@@ -440,3 +440,38 @@ class BasicAuthSuccessCache:
         for key, expires_at in list(self._entries.items()):
             if expires_at <= now:
                 del self._entries[key]
+
+
+async def authenticate_basic_request(
+    request,
+    *,
+    ldap_auth,
+    rate_limiter: BasicAuthRateLimiter,
+    cache: BasicAuthSuccessCache,
+    trusted_proxies: list[str] | None = None,
+) -> tuple[str | None, bool]:
+    """Resolve an Authorization: Basic request to a username.
+
+    Returns (username, attempted). A present but invalid Basic header returns
+    (None, True) so the caller can send a 401 challenge.
+    """
+    auth_header = request.headers.get('authorization', '')
+    if not auth_header.startswith('Basic '):
+        return None, False
+
+    client_ip = get_client_ip(request, trusted_proxies)
+    creds = parse_basic_auth(auth_header)
+    if rate_limiter.is_locked_out(client_ip, username=creds[0] if creds else None):
+        log.warning('Basic auth: rejecting locked-out IP %s', client_ip)
+        return None, True
+    if creds and cache.is_valid(creds[0], creds[1]):
+        rate_limiter.record_success(client_ip, creds[0])
+        return creds[0], True
+    if creds and await ldap_auth.authenticate(creds[0], creds[1]):
+        rate_limiter.record_success(client_ip, creds[0])
+        cache.record_success(creds[0], creds[1])
+        return creds[0], True
+    if creds:
+        cache.clear(creds[0], creds[1])
+    rate_limiter.record_failure(client_ip, creds[0] if creds else None)
+    return None, True

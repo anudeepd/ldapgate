@@ -23,8 +23,8 @@ from ldapgate._auth_utils import (
     _is_safe_host,
     _is_trusted_host,
     _username_log,
+    authenticate_basic_request,
     get_client_ip,
-    parse_basic_auth,
 )
 from ldapgate.config import LDAPConfig
 from ldapgate.ldap import LDAPAuthenticator
@@ -848,25 +848,15 @@ class ProxyApp:
                     )
 
             # Check for HTTP Basic auth first (WebDAV clients, curl, etc.)
-            auth_header = request.headers.get('authorization', '')
-            if auth_header.startswith('Basic '):
-                client_ip = get_client_ip(request, self.config.proxy.trusted_proxies)
-                creds = parse_basic_auth(auth_header)
-                if self._basic_auth_limiter.is_locked_out(client_ip, username=creds[0] if creds else None):
-                    log.warning('Basic auth: rejecting locked-out IP %s', client_ip)
-                    return self._add_security_headers(_401)
-                if creds and self._basic_auth_cache.is_valid(creds[0], creds[1]):
-                    self._basic_auth_limiter.record_success(client_ip, creds[0])
-                    username = creds[0]
-                elif creds and await self.ldap_auth.authenticate(creds[0], creds[1]):
-                    self._basic_auth_limiter.record_success(client_ip, creds[0])
-                    self._basic_auth_cache.record_success(creds[0], creds[1])
-                    username = creds[0]
-                else:
-                    if creds:
-                        self._basic_auth_cache.clear(creds[0], creds[1])
-                    self._basic_auth_limiter.record_failure(client_ip, creds[0] if creds else None)
-                    return self._add_security_headers(_401)
+            username, basic_attempted = await authenticate_basic_request(
+                request,
+                ldap_auth=self.ldap_auth,
+                rate_limiter=self._basic_auth_limiter,
+                cache=self._basic_auth_cache,
+                trusted_proxies=self.config.proxy.trusted_proxies,
+            )
+            if basic_attempted and username is None:
+                return self._add_security_headers(_401)
 
             if username is None:
                 # Fall back to cookie/session auth
