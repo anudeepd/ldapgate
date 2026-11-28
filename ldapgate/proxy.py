@@ -15,6 +15,8 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 
 from ldapgate._auth_utils import (
+    COOP_HEADER,
+    SECURITY_HEADERS,
     BasicAuthRateLimiter,
     BasicAuthSuccessCache,
     _get_request_scheme,
@@ -40,17 +42,6 @@ _401 = Response(
 # Strip CR/LF control chars from usernames before they are injected into
 # forwarded headers to prevent HTTP header injection.
 _HEADER_UNSAFE_CHARS = str.maketrans({'\r': '', '\n': ''})
-
-# Security headers added to all responses
-_SECURITY_HEADERS = {
-    'X-Frame-Options': 'DENY',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
-    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-    'Pragma': 'no-cache',
-    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), interest-cohort=()',
-}
-_COOP_HEADER = ('Cross-Origin-Opener-Policy', 'same-origin')
 
 # Headers that must not be forwarded between proxy hops (RFC 2616 §13.5.1)
 _HOP_BY_HOP = frozenset(
@@ -395,11 +386,11 @@ def _add_security_headers(
 ) -> Response:
     """Add security headers to a response."""
     response_headers_lower = {k.lower() for k in response.headers}
-    for key, value in _SECURITY_HEADERS.items():
+    for key, value in SECURITY_HEADERS.items():
         if key.lower() not in response_headers_lower:
             response.headers[key] = value
     if scheme == 'https':
-        key, value = _COOP_HEADER
+        key, value = COOP_HEADER
         if key.lower() not in response_headers_lower:
             response.headers[key] = value
     # Preserve any existing CSP (e.g. nonce from login form) rather than overwriting

@@ -11,6 +11,8 @@ from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
 from ldapgate._auth_utils import (
+    COOP_HEADER,
+    SECURITY_HEADERS,
     BasicAuthRateLimiter,
     BasicAuthSuccessCache,
     _get_request_scheme,
@@ -30,16 +32,6 @@ _401 = Response(
     status_code=401,
     headers={'WWW-Authenticate': 'Basic realm="LDAPGate"'},
 )
-
-# Security headers added to all responses (must match proxy.py)
-_SECURITY_HEADERS = {
-    'X-Frame-Options': 'DENY',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
-    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-    'Pragma': 'no-cache',
-}
-_COOP_HEADER = ('Cross-Origin-Opener-Policy', 'same-origin')
 
 
 class LDAPAuthMiddleware(BaseHTTPMiddleware):
@@ -242,11 +234,11 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
 
     def _add_security_headers(self, response: Response, request: Request | None = None) -> Response:
         """Add security headers to a response."""
-        for key, value in _SECURITY_HEADERS.items():
+        for key, value in SECURITY_HEADERS.items():
             if key.lower() not in response.headers:
                 response.headers[key] = value
         if request is not None and _get_request_scheme(request, self.config.proxy.trusted_proxies) == 'https':
-            key, value = _COOP_HEADER
+            key, value = COOP_HEADER
             if key.lower() not in response.headers:
                 response.headers[key] = value
         # Preserve any existing CSP (e.g. nonce from login form) rather than overwriting
@@ -256,8 +248,6 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
                 "style-src 'self'; img-src 'self' data:; font-src 'self' data:"
             )
             response.headers['Content-Security-Policy'] = csp
-        if 'permissions-policy' not in {k.lower() for k in response.headers}:
-            response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=(), interest-cohort=()'
         if self.config.proxy.secure_cookies and self.config.proxy.hsts_max_age > 0:
             response.headers['Strict-Transport-Security'] = (
                 f'max-age={self.config.proxy.hsts_max_age}; includeSubDomains'

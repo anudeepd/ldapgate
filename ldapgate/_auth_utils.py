@@ -15,6 +15,16 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+SECURITY_HEADERS = {
+    'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    'Pragma': 'no-cache',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), interest-cohort=()',
+}
+COOP_HEADER = ('Cross-Origin-Opener-Policy', 'same-origin')
+
 
 def _username_log(username: str, mask: bool = True) -> str:
     """Mask username for privacy in logs: first char + SHA-256 suffix."""
