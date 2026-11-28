@@ -145,8 +145,7 @@ class ProxySettings(BaseModel):
         3600,
         ge=1,
         description=(
-            'Absolute lifetime of the signed session cookie and token in seconds. '
-            'Must be at least idle_timeout.'
+            'Absolute lifetime of the signed session cookie and token in seconds. Must be at least idle_timeout.'
         ),
     )
     csrf_ttl: int = Field(
@@ -300,8 +299,7 @@ class ProxySettings(BaseModel):
     @field_validator('logout_path')
     @classmethod
     def _validate_paths_distinct(cls, v: str, info) -> str:
-        login = (info.data or {}).get('login_path', '')
-        if login and v == login:
+        if (info.data or {}).get('login_path') == v:
             raise ValueError('login_path and logout_path must be different paths')
         return v
 
@@ -343,12 +341,13 @@ class LDAPConfig(BaseSettings):
             FileNotFoundError: If config file doesn't exist
             yaml.YAMLError: If YAML is invalid
         """
-        path = Path(path)
-        if not path.exists():
-            raise FileNotFoundError(f'Config file not found: {path}')
-
-        with open(path) as f:
-            data = yaml.safe_load(f)
+        config_path = Path(path).expanduser().resolve()
+        try:
+            # The config path is an explicit operator input, not request data.
+            with config_path.open(encoding='utf-8') as config_file:  # NOSONAR(S2083,S6549)
+                data = yaml.safe_load(config_file)
+        except FileNotFoundError:
+            raise FileNotFoundError(f'Config file not found: {path}') from None
 
         if not data:
             raise ValueError('Empty config file')

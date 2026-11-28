@@ -30,7 +30,7 @@ jobs:
       - name: Run Python tests with coverage
         run: |
           mkdir -p coverage
-          uv run --frozen pytest --cov=ldapgate --cov-branch --cov-report=term-missing --cov-report=xml:coverage/python-coverage.xml -q
+          uv run --frozen pytest --cov=ldapgate --cov-branch --cov-report=term-missing --cov-report=xml:coverage/python-coverage.xml --cov-fail-under=100 -q
 
       - name: Authenticate to SonarQube Cloud
         id: sonar-auth

@@ -552,29 +552,25 @@ def test_middleware_https_bypass_without_trusted_proxy():
         assert resp.status_code == 421
 
 
-def test_middleware_get_scheme_trusted_proxy():
-    """Test that _get_scheme honours X-Forwarded-Proto from a trusted proxy."""
+def test_request_scheme_honours_trusted_proxy():
+    """Test that request scheme detection honours X-Forwarded-Proto from a trusted proxy."""
     from unittest.mock import MagicMock
 
-    from ldapgate.middleware import LDAPAuthMiddleware
+    from ldapgate._auth_utils import _get_request_scheme
 
     config = _test_config()
-    config.proxy.secure_cookies = True
     config.proxy.trusted_proxies = ['127.0.0.1']
-
-    app = FastAPI()
-    middleware = LDAPAuthMiddleware(app, config=config)
 
     mock_request = MagicMock()
     mock_request.client.host = '127.0.0.1'
     mock_request.headers.get = lambda key, default=None: 'https' if key == 'x-forwarded-proto' else default
     mock_request.url.scheme = 'http'
 
-    assert middleware._get_scheme(mock_request) == 'https'
+    assert _get_request_scheme(mock_request, config.proxy.trusted_proxies) == 'https'
 
     # Untrusted proxy should not honour X-Forwarded-Proto
     mock_request.client.host = '192.168.1.1'
-    assert middleware._get_scheme(mock_request) == 'http'
+    assert _get_request_scheme(mock_request, config.proxy.trusted_proxies) == 'http'
 
 
 def test_safe_host_validation():

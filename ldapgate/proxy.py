@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import hashlib
 import inspect
 import logging
 import os
@@ -18,9 +17,10 @@ from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 from ldapgate._auth_utils import (
     BasicAuthRateLimiter,
     BasicAuthSuccessCache,
-    _is_ip_in_networks,
+    _get_request_scheme,
     _is_safe_host,
     _is_trusted_host,
+    _username_log,
     get_client_ip,
     parse_basic_auth,
 )
@@ -67,16 +67,6 @@ _HOP_BY_HOP = frozenset(
         'content-length',
     }
 )
-
-
-def _username_log(username: str, mask: bool = True) -> str:
-    """Mask username for privacy in logs: first char + SHA-256 suffix."""
-    if not mask:
-        return username.replace('\r', '').replace('\n', '')
-    h = hashlib.sha256(username.encode()).hexdigest()[:8]
-    safe = username.strip()
-    prefix = safe[0] if safe else '?'
-    return f'{prefix}***{h}'
 
 
 # Predefined safe error messages (prevent phishing via URL parameters)
@@ -332,6 +322,7 @@ def _is_same_origin(origin: str, host: str) -> bool:
             if host_port and not origin_port:
                 default_port = '443' if parsed.scheme == 'https' else '80'
                 return host_port == default_port
+            return False
         return True
     except Exception:
         return False
@@ -390,6 +381,7 @@ def _is_safe_referer(referer: str, host: str, trusted_hosts: list[str] | None = 
             if host_port and not referer_port:
                 default_port = '443' if parsed.scheme == 'https' else '80'
                 return host_port == default_port
+            return False
         return True
     except Exception:
         return False
@@ -436,12 +428,7 @@ def _secure_transport_required(request: Request, config: LDAPConfig) -> bool:
     """Return True when secure cookies require HTTPS for this request."""
     if not config.proxy.secure_cookies:
         return False
-    direct_ip = request.client.host if request.client else ''
-    if config.proxy.trusted_proxies and _is_ip_in_networks(direct_ip, config.proxy.trusted_proxies):
-        scheme = request.headers.get('x-forwarded-proto', request.url.scheme)
-    else:
-        scheme = request.url.scheme
-    return scheme != 'https'
+    return _get_request_scheme(request, config.proxy.trusted_proxies) != 'https'
 
 
 def _https_required_response(config: LDAPConfig) -> Response:
@@ -593,9 +580,11 @@ class ProxyApp:
                 timeout=httpx.Timeout(30.0, connect=10.0),
                 limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
             )
-            yield
-            await app.state.http_client.aclose()
-            await asyncio.to_thread(self.ldap_auth.close)
+            try:
+                yield
+            finally:
+                await app.state.http_client.aclose()
+                await asyncio.to_thread(self.ldap_auth.close)
 
         self.app = FastAPI(lifespan=lifespan)
         self._setup_routes()
@@ -607,7 +596,7 @@ class ProxyApp:
         request: Request | None = None,
     ) -> Response:
         """Add security headers including CSP nonce and HSTS to a response."""
-        scheme = self._get_scheme(request) if request is not None else None
+        scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies) if request is not None else None
         return _add_security_headers(response, nonce=nonce, config=self.config, scheme=scheme)
 
     def _render_login_form(
@@ -632,17 +621,6 @@ class ProxyApp:
             Response(content=html, media_type='text/html'),
             nonce=nonce,
         )
-
-    def _get_scheme(self, request: Request) -> str:
-        """Determine the effective protocol scheme for the request.
-
-        If the direct client is a trusted proxy, honours X-Forwarded-Proto.
-        Otherwise uses the ASGI scheme directly.
-        """
-        direct_ip = request.client.host if request.client else ''
-        if self.config.proxy.trusted_proxies and _is_ip_in_networks(direct_ip, self.config.proxy.trusted_proxies):
-            return request.headers.get('x-forwarded-proto', request.url.scheme)
-        return request.url.scheme
 
     def _cookie_name(self) -> str:
         """Return the session cookie name, with __Host- prefix when secure."""
@@ -868,7 +846,7 @@ class ProxyApp:
             # Enforce HTTPS when secure_cookies is enabled, to prevent
             # session cookies from being sent over cleartext connections.
             if self.config.proxy.secure_cookies:
-                scheme = self._get_scheme(request)
+                scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies)
                 if scheme != 'https':
                     return self._add_security_headers(
                         Response(
@@ -1035,7 +1013,7 @@ class ProxyApp:
             if direct_ip:
                 headers['X-Forwarded-For'] = direct_ip
             # Add X-Forwarded-Proto
-            scheme = self._get_scheme(request)
+            scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies)
             headers['X-Forwarded-Proto'] = scheme
 
             try:

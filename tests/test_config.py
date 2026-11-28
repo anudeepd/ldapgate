@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from ldapgate.config import LDAPSettings, ProxySettings, load_config
+from ldapgate.config import LDAPConfig, LDAPSettings, ProxySettings, load_config, validate_backend_url
 
 
 def test_load_config_from_yaml():
@@ -365,3 +365,73 @@ def test_max_sessions_per_user_default():
         secret_key='x9Q#mK2vL$pN4wR8tJ6bY3cH7fG1eA5!',
     )
     assert settings.max_sessions_per_user == 0
+
+
+def test_backend_url_requires_http_scheme():
+    with pytest.raises(ValueError, match='start with http'):
+        validate_backend_url('ftp://example.com/app')
+
+
+def test_allowed_users_can_be_omitted_when_group_is_configured():
+    settings = LDAPSettings(
+        url='ldaps://dc.example.com:636',
+        bind_dn='CN=svc,CN=Users,DC=example,DC=com',
+        bind_password='secret',
+        base_dn='DC=example,DC=com',
+        group_dn='CN=app-users,DC=example,DC=com',
+    )
+    assert settings.allowed_users is None
+    assert LDAPSettings._validate_allowed_users(None) is None
+
+
+def test_proxy_settings_allow_no_backend():
+    settings = ProxySettings(secret_key='x9Q#mK2vL$pN4wR8tJ6bY3cH7fG1eA5!')
+    assert settings.backend_url is None
+    assert ProxySettings._validate_backend_url(None) is None
+
+
+def test_proxy_settings_reject_weak_secret():
+    with pytest.raises(ValueError, match='too weak'):
+        ProxySettings(secret_key='change-me')
+
+
+def test_auth_paths_must_be_absolute():
+    with pytest.raises(ValueError, match='must start'):
+        ProxySettings(
+            secret_key='x9Q#mK2vL$pN4wR8tJ6bY3cH7fG1eA5!',
+            login_path='login',
+        )
+
+
+def test_auth_paths_outside_the_reserved_prefix_warn(caplog):
+    settings = ProxySettings(
+        secret_key='x9Q#mK2vL$pN4wR8tJ6bY3cH7fG1eA5!',
+        login_path='/login',
+        logout_path='/logout',
+    )
+    assert settings.login_path == '/login'
+    assert "Auth path '/login' is not under '/_auth/'" in caplog.text
+
+
+def test_login_and_logout_paths_must_differ():
+    with pytest.raises(ValueError, match='must be different'):
+        ProxySettings(
+            secret_key='x9Q#mK2vL$pN4wR8tJ6bY3cH7fG1eA5!',
+            login_path='/login',
+            logout_path='/login',
+        )
+
+
+def test_load_config_reads_environment(monkeypatch):
+    monkeypatch.setenv('LDAP__URL', 'ldaps://dc.example.com:636')
+    monkeypatch.setenv('LDAP__BIND_DN', 'CN=svc,DC=example,DC=com')
+    monkeypatch.setenv('LDAP__BIND_PASSWORD', 'secret')
+    monkeypatch.setenv('LDAP__BASE_DN', 'DC=example,DC=com')
+    monkeypatch.setenv('LDAP__ALLOWED_USERS', '["alice"]')
+    monkeypatch.setenv('PROXY__SECRET_KEY', 'x9Q#mK2vL$pN4wR8tJ6bY3cH7fG1eA5!')
+
+    from_env = LDAPConfig.from_env()
+    loaded = load_config()
+
+    assert from_env.ldap.url == 'ldaps://dc.example.com:636'
+    assert loaded.ldap.allowed_users == ['alice']

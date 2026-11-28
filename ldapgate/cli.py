@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -27,10 +28,9 @@ def _sanitize_error_message(exc: Exception) -> str:
         (r'password[^\s]*', '[REDACTED_PASSWORD]'),
         (r'secret[^\s]*', '[REDACTED_SECRET]'),
         (r'bind_dn[^\s]*', '[REDACTED_DN]'),
-        (r'ldap://[^\s]+', '[REDACTED_URL]'),
+        (r'ldap://[^\s]+', '[REDACTED_URL]'),  # NOSONAR(S5332) -- redaction pattern, not a connection.
         (r'ldaps://[^\s]+', '[REDACTED_URL]'),
     ]
-    import re
 
     for pattern, replacement in redactions:
         msg = re.sub(pattern, replacement, msg, flags=re.IGNORECASE)
@@ -45,8 +45,9 @@ def cli():
 def _configure_logging(log_file: Path | None) -> None:
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     if log_file:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        handlers.append(logging.FileHandler(log_file, encoding='utf-8'))
+        # Log destinations are explicit operator input.
+        log_file.parent.mkdir(parents=True, exist_ok=True)  # NOSONAR(S2083)
+        handlers.append(logging.FileHandler(log_file, encoding='utf-8'))  # NOSONAR(S2083)
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(levelname)-8s %(name)s %(message)s',

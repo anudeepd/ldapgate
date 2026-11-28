@@ -16,6 +16,16 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 
+def _username_log(username: str, mask: bool = True) -> str:
+    """Mask username for privacy in logs: first char + SHA-256 suffix."""
+    if not mask:
+        return username.replace('\r', '').replace('\n', '')
+    digest = hashlib.sha256(username.encode()).hexdigest()[:8]
+    safe = username.strip()
+    prefix = safe[0] if safe else '?'
+    return f'{prefix}***{digest}'
+
+
 def _is_ip_in_networks(ip_str: str, networks: list[str]) -> bool:
     """Check if an IP string matches any of the CIDR or exact IP entries."""
     try:
@@ -32,6 +42,14 @@ def _is_ip_in_networks(ip_str: str, networks: list[str]) -> bool:
         except ValueError:
             continue
     return False
+
+
+def _get_request_scheme(request, trusted_proxies: list[str] | None = None) -> str:
+    """Return the effective URL scheme, trusting a forwarded scheme only from a trusted proxy."""
+    direct_ip = request.client.host if request.client else ''
+    if trusted_proxies and _is_ip_in_networks(direct_ip, trusted_proxies):
+        return request.headers.get('x-forwarded-proto', request.url.scheme)
+    return request.url.scheme
 
 
 def get_client_ip(request, trusted_proxies: list[str] | None = None) -> str:

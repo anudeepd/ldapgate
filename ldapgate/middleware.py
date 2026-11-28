@@ -1,7 +1,6 @@
 """Starlette middleware for FastAPI LDAP authentication."""
 
 import contextlib
-import hashlib
 import logging
 from urllib.parse import quote
 
@@ -14,9 +13,10 @@ from starlette.responses import RedirectResponse, Response
 from ldapgate._auth_utils import (
     BasicAuthRateLimiter,
     BasicAuthSuccessCache,
-    _is_ip_in_networks,
+    _get_request_scheme,
     _is_safe_host,
     _is_trusted_host,
+    _username_log,
     get_client_ip,
     parse_basic_auth,
 )
@@ -25,17 +25,6 @@ from ldapgate.ldap import LDAPAuthenticator
 from ldapgate.sessions import SessionManager
 
 log = logging.getLogger(__name__)
-
-
-def _username_log(username: str, mask: bool = True) -> str:
-    """Mask username for privacy in logs: first char + SHA-256 suffix."""
-    if not mask:
-        return username.replace('\r', '').replace('\n', '')
-    h = hashlib.sha256(username.encode()).hexdigest()[:8]
-    safe = username.strip()
-    prefix = safe[0] if safe else '?'
-    return f'{prefix}***{h}'
-
 
 _401 = Response(
     status_code=401,
@@ -124,7 +113,7 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
 
         # Enforce HTTPS when secure_cookies is enabled
         if self.config.proxy.secure_cookies:
-            scheme = self._get_scheme(request)
+            scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies)
             if scheme != 'https':
                 return add_headers(
                     Response(
@@ -236,7 +225,7 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
         direct_ip = request.client.host if request.client else ''
         if direct_ip:
             mutable_headers['X-Forwarded-For'] = direct_ip
-        scheme = self._get_scheme(request)
+        scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies)
         mutable_headers['X-Forwarded-Proto'] = scheme
         if (
             (original_host := request.headers.get('host'))
@@ -251,23 +240,12 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         return add_headers(response)
 
-    def _get_scheme(self, request: Request) -> str:
-        """Determine the effective protocol scheme for the request.
-
-        If the direct client is a trusted proxy, honours X-Forwarded-Proto.
-        Otherwise uses the ASGI scheme directly.
-        """
-        direct_ip = request.client.host if request.client else ''
-        if self.config.proxy.trusted_proxies and _is_ip_in_networks(direct_ip, self.config.proxy.trusted_proxies):
-            return request.headers.get('x-forwarded-proto', request.url.scheme)
-        return request.url.scheme
-
     def _add_security_headers(self, response: Response, request: Request | None = None) -> Response:
         """Add security headers to a response."""
         for key, value in _SECURITY_HEADERS.items():
             if key.lower() not in response.headers:
                 response.headers[key] = value
-        if request is not None and self._get_scheme(request) == 'https':
+        if request is not None and _get_request_scheme(request, self.config.proxy.trusted_proxies) == 'https':
             key, value = _COOP_HEADER
             if key.lower() not in response.headers:
                 response.headers[key] = value
