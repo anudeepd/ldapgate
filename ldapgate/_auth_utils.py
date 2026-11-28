@@ -15,6 +15,26 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+SECURITY_HEADERS = {
+    'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    'Pragma': 'no-cache',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), interest-cohort=()',
+}
+COOP_HEADER = ('Cross-Origin-Opener-Policy', 'same-origin')
+
+
+def _username_log(username: str, mask: bool = True) -> str:
+    """Mask username for privacy in logs: first char + SHA-256 suffix."""
+    if not mask:
+        return username.replace('\r', '').replace('\n', '')
+    digest = hashlib.sha256(username.encode()).hexdigest()[:8]
+    safe = username.strip()
+    prefix = safe[0] if safe else '?'
+    return f'{prefix}***{digest}'
+
 
 def _is_ip_in_networks(ip_str: str, networks: list[str]) -> bool:
     """Check if an IP string matches any of the CIDR or exact IP entries."""
@@ -32,6 +52,14 @@ def _is_ip_in_networks(ip_str: str, networks: list[str]) -> bool:
         except ValueError:
             continue
     return False
+
+
+def _get_request_scheme(request, trusted_proxies: list[str] | None = None) -> str:
+    """Return the effective URL scheme, trusting a forwarded scheme only from a trusted proxy."""
+    direct_ip = request.client.host if request.client else ''
+    if trusted_proxies and _is_ip_in_networks(direct_ip, trusted_proxies):
+        return request.headers.get('x-forwarded-proto', request.url.scheme)
+    return request.url.scheme
 
 
 def get_client_ip(request, trusted_proxies: list[str] | None = None) -> str:
@@ -412,3 +440,38 @@ class BasicAuthSuccessCache:
         for key, expires_at in list(self._entries.items()):
             if expires_at <= now:
                 del self._entries[key]
+
+
+async def authenticate_basic_request(
+    request,
+    *,
+    ldap_auth,
+    rate_limiter: BasicAuthRateLimiter,
+    cache: BasicAuthSuccessCache,
+    trusted_proxies: list[str] | None = None,
+) -> tuple[str | None, bool]:
+    """Resolve an Authorization: Basic request to a username.
+
+    Returns (username, attempted). A present but invalid Basic header returns
+    (None, True) so the caller can send a 401 challenge.
+    """
+    auth_header = request.headers.get('authorization', '')
+    if not auth_header.startswith('Basic '):
+        return None, False
+
+    client_ip = get_client_ip(request, trusted_proxies)
+    creds = parse_basic_auth(auth_header)
+    if rate_limiter.is_locked_out(client_ip, username=creds[0] if creds else None):
+        log.warning('Basic auth: rejecting locked-out IP %s', client_ip)
+        return None, True
+    if creds and cache.is_valid(creds[0], creds[1]):
+        rate_limiter.record_success(client_ip, creds[0])
+        return creds[0], True
+    if creds and await ldap_auth.authenticate(creds[0], creds[1]):
+        rate_limiter.record_success(client_ip, creds[0])
+        cache.record_success(creds[0], creds[1])
+        return creds[0], True
+    if creds:
+        cache.clear(creds[0], creds[1])
+    rate_limiter.record_failure(client_ip, creds[0] if creds else None)
+    return None, True

@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import hashlib
 import inspect
 import logging
 import os
@@ -16,13 +15,16 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from jinja2 import Environment, FileSystemLoader, TemplateNotFound
 
 from ldapgate._auth_utils import (
+    COOP_HEADER,
+    SECURITY_HEADERS,
     BasicAuthRateLimiter,
     BasicAuthSuccessCache,
-    _is_ip_in_networks,
+    _get_request_scheme,
     _is_safe_host,
     _is_trusted_host,
+    _username_log,
+    authenticate_basic_request,
     get_client_ip,
-    parse_basic_auth,
 )
 from ldapgate.config import LDAPConfig
 from ldapgate.ldap import LDAPAuthenticator
@@ -41,17 +43,6 @@ _401 = Response(
 # forwarded headers to prevent HTTP header injection.
 _HEADER_UNSAFE_CHARS = str.maketrans({'\r': '', '\n': ''})
 
-# Security headers added to all responses
-_SECURITY_HEADERS = {
-    'X-Frame-Options': 'DENY',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
-    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-    'Pragma': 'no-cache',
-    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), interest-cohort=()',
-}
-_COOP_HEADER = ('Cross-Origin-Opener-Policy', 'same-origin')
-
 # Headers that must not be forwarded between proxy hops (RFC 2616 §13.5.1)
 _HOP_BY_HOP = frozenset(
     {
@@ -67,16 +58,6 @@ _HOP_BY_HOP = frozenset(
         'content-length',
     }
 )
-
-
-def _username_log(username: str, mask: bool = True) -> str:
-    """Mask username for privacy in logs: first char + SHA-256 suffix."""
-    if not mask:
-        return username.replace('\r', '').replace('\n', '')
-    h = hashlib.sha256(username.encode()).hexdigest()[:8]
-    safe = username.strip()
-    prefix = safe[0] if safe else '?'
-    return f'{prefix}***{h}'
 
 
 # Predefined safe error messages (prevent phishing via URL parameters)
@@ -332,6 +313,7 @@ def _is_same_origin(origin: str, host: str) -> bool:
             if host_port and not origin_port:
                 default_port = '443' if parsed.scheme == 'https' else '80'
                 return host_port == default_port
+            return False
         return True
     except Exception:
         return False
@@ -390,6 +372,7 @@ def _is_safe_referer(referer: str, host: str, trusted_hosts: list[str] | None = 
             if host_port and not referer_port:
                 default_port = '443' if parsed.scheme == 'https' else '80'
                 return host_port == default_port
+            return False
         return True
     except Exception:
         return False
@@ -403,11 +386,11 @@ def _add_security_headers(
 ) -> Response:
     """Add security headers to a response."""
     response_headers_lower = {k.lower() for k in response.headers}
-    for key, value in _SECURITY_HEADERS.items():
+    for key, value in SECURITY_HEADERS.items():
         if key.lower() not in response_headers_lower:
             response.headers[key] = value
     if scheme == 'https':
-        key, value = _COOP_HEADER
+        key, value = COOP_HEADER
         if key.lower() not in response_headers_lower:
             response.headers[key] = value
     # Preserve any existing CSP (e.g. nonce from login form) rather than overwriting
@@ -436,12 +419,7 @@ def _secure_transport_required(request: Request, config: LDAPConfig) -> bool:
     """Return True when secure cookies require HTTPS for this request."""
     if not config.proxy.secure_cookies:
         return False
-    direct_ip = request.client.host if request.client else ''
-    if config.proxy.trusted_proxies and _is_ip_in_networks(direct_ip, config.proxy.trusted_proxies):
-        scheme = request.headers.get('x-forwarded-proto', request.url.scheme)
-    else:
-        scheme = request.url.scheme
-    return scheme != 'https'
+    return _get_request_scheme(request, config.proxy.trusted_proxies) != 'https'
 
 
 def _https_required_response(config: LDAPConfig) -> Response:
@@ -593,9 +571,11 @@ class ProxyApp:
                 timeout=httpx.Timeout(30.0, connect=10.0),
                 limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
             )
-            yield
-            await app.state.http_client.aclose()
-            await asyncio.to_thread(self.ldap_auth.close)
+            try:
+                yield
+            finally:
+                await app.state.http_client.aclose()
+                await asyncio.to_thread(self.ldap_auth.close)
 
         self.app = FastAPI(lifespan=lifespan)
         self._setup_routes()
@@ -607,7 +587,7 @@ class ProxyApp:
         request: Request | None = None,
     ) -> Response:
         """Add security headers including CSP nonce and HSTS to a response."""
-        scheme = self._get_scheme(request) if request is not None else None
+        scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies) if request is not None else None
         return _add_security_headers(response, nonce=nonce, config=self.config, scheme=scheme)
 
     def _render_login_form(
@@ -632,17 +612,6 @@ class ProxyApp:
             Response(content=html, media_type='text/html'),
             nonce=nonce,
         )
-
-    def _get_scheme(self, request: Request) -> str:
-        """Determine the effective protocol scheme for the request.
-
-        If the direct client is a trusted proxy, honours X-Forwarded-Proto.
-        Otherwise uses the ASGI scheme directly.
-        """
-        direct_ip = request.client.host if request.client else ''
-        if self.config.proxy.trusted_proxies and _is_ip_in_networks(direct_ip, self.config.proxy.trusted_proxies):
-            return request.headers.get('x-forwarded-proto', request.url.scheme)
-        return request.url.scheme
 
     def _cookie_name(self) -> str:
         """Return the session cookie name, with __Host- prefix when secure."""
@@ -868,7 +837,7 @@ class ProxyApp:
             # Enforce HTTPS when secure_cookies is enabled, to prevent
             # session cookies from being sent over cleartext connections.
             if self.config.proxy.secure_cookies:
-                scheme = self._get_scheme(request)
+                scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies)
                 if scheme != 'https':
                     return self._add_security_headers(
                         Response(
@@ -879,25 +848,15 @@ class ProxyApp:
                     )
 
             # Check for HTTP Basic auth first (WebDAV clients, curl, etc.)
-            auth_header = request.headers.get('authorization', '')
-            if auth_header.startswith('Basic '):
-                client_ip = get_client_ip(request, self.config.proxy.trusted_proxies)
-                creds = parse_basic_auth(auth_header)
-                if self._basic_auth_limiter.is_locked_out(client_ip, username=creds[0] if creds else None):
-                    log.warning('Basic auth: rejecting locked-out IP %s', client_ip)
-                    return self._add_security_headers(_401)
-                if creds and self._basic_auth_cache.is_valid(creds[0], creds[1]):
-                    self._basic_auth_limiter.record_success(client_ip, creds[0])
-                    username = creds[0]
-                elif creds and await self.ldap_auth.authenticate(creds[0], creds[1]):
-                    self._basic_auth_limiter.record_success(client_ip, creds[0])
-                    self._basic_auth_cache.record_success(creds[0], creds[1])
-                    username = creds[0]
-                else:
-                    if creds:
-                        self._basic_auth_cache.clear(creds[0], creds[1])
-                    self._basic_auth_limiter.record_failure(client_ip, creds[0] if creds else None)
-                    return self._add_security_headers(_401)
+            username, basic_attempted = await authenticate_basic_request(
+                request,
+                ldap_auth=self.ldap_auth,
+                rate_limiter=self._basic_auth_limiter,
+                cache=self._basic_auth_cache,
+                trusted_proxies=self.config.proxy.trusted_proxies,
+            )
+            if basic_attempted and username is None:
+                return self._add_security_headers(_401)
 
             if username is None:
                 # Fall back to cookie/session auth
@@ -1035,7 +994,7 @@ class ProxyApp:
             if direct_ip:
                 headers['X-Forwarded-For'] = direct_ip
             # Add X-Forwarded-Proto
-            scheme = self._get_scheme(request)
+            scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies)
             headers['X-Forwarded-Proto'] = scheme
 
             try:

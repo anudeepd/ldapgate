@@ -1,7 +1,6 @@
 """Starlette middleware for FastAPI LDAP authentication."""
 
 import contextlib
-import hashlib
 import logging
 from urllib.parse import quote
 
@@ -12,13 +11,16 @@ from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
 from ldapgate._auth_utils import (
+    COOP_HEADER,
+    SECURITY_HEADERS,
     BasicAuthRateLimiter,
     BasicAuthSuccessCache,
-    _is_ip_in_networks,
+    _get_request_scheme,
     _is_safe_host,
     _is_trusted_host,
+    _username_log,
+    authenticate_basic_request,
     get_client_ip,
-    parse_basic_auth,
 )
 from ldapgate.config import LDAPConfig
 from ldapgate.ldap import LDAPAuthenticator
@@ -26,31 +28,10 @@ from ldapgate.sessions import SessionManager
 
 log = logging.getLogger(__name__)
 
-
-def _username_log(username: str, mask: bool = True) -> str:
-    """Mask username for privacy in logs: first char + SHA-256 suffix."""
-    if not mask:
-        return username.replace('\r', '').replace('\n', '')
-    h = hashlib.sha256(username.encode()).hexdigest()[:8]
-    safe = username.strip()
-    prefix = safe[0] if safe else '?'
-    return f'{prefix}***{h}'
-
-
 _401 = Response(
     status_code=401,
     headers={'WWW-Authenticate': 'Basic realm="LDAPGate"'},
 )
-
-# Security headers added to all responses (must match proxy.py)
-_SECURITY_HEADERS = {
-    'X-Frame-Options': 'DENY',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
-    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
-    'Pragma': 'no-cache',
-}
-_COOP_HEADER = ('Cross-Origin-Opener-Policy', 'same-origin')
 
 
 class LDAPAuthMiddleware(BaseHTTPMiddleware):
@@ -124,7 +105,7 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
 
         # Enforce HTTPS when secure_cookies is enabled
         if self.config.proxy.secure_cookies:
-            scheme = self._get_scheme(request)
+            scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies)
             if scheme != 'https':
                 return add_headers(
                     Response(
@@ -142,25 +123,15 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
         username: str | None = None
 
         # Check HTTP Basic auth first (WebDAV clients, curl, etc.)
-        auth_header = request.headers.get('authorization', '')
-        if auth_header.startswith('Basic '):
-            client_ip = get_client_ip(request, self.config.proxy.trusted_proxies)
-            creds = parse_basic_auth(auth_header)
-            if self._basic_auth_limiter.is_locked_out(client_ip, username=creds[0] if creds else None):
-                log.warning('Basic auth: rejecting locked-out IP %s', client_ip)
-                return add_headers(_401)
-            if creds and self._basic_auth_cache.is_valid(creds[0], creds[1]):
-                self._basic_auth_limiter.record_success(client_ip, creds[0])
-                username = creds[0]
-            elif creds and await self.ldap_auth.authenticate(creds[0], creds[1]):
-                self._basic_auth_limiter.record_success(client_ip, creds[0])
-                self._basic_auth_cache.record_success(creds[0], creds[1])
-                username = creds[0]
-            else:
-                if creds:
-                    self._basic_auth_cache.clear(creds[0], creds[1])
-                self._basic_auth_limiter.record_failure(client_ip, creds[0] if creds else None)
-                return add_headers(_401)
+        username, basic_attempted = await authenticate_basic_request(
+            request,
+            ldap_auth=self.ldap_auth,
+            rate_limiter=self._basic_auth_limiter,
+            cache=self._basic_auth_cache,
+            trusted_proxies=self.config.proxy.trusted_proxies,
+        )
+        if basic_attempted and username is None:
+            return add_headers(_401)
 
         # Fall back to session cookie
         if username is None:
@@ -236,7 +207,7 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
         direct_ip = request.client.host if request.client else ''
         if direct_ip:
             mutable_headers['X-Forwarded-For'] = direct_ip
-        scheme = self._get_scheme(request)
+        scheme = _get_request_scheme(request, self.config.proxy.trusted_proxies)
         mutable_headers['X-Forwarded-Proto'] = scheme
         if (
             (original_host := request.headers.get('host'))
@@ -251,24 +222,13 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         return add_headers(response)
 
-    def _get_scheme(self, request: Request) -> str:
-        """Determine the effective protocol scheme for the request.
-
-        If the direct client is a trusted proxy, honours X-Forwarded-Proto.
-        Otherwise uses the ASGI scheme directly.
-        """
-        direct_ip = request.client.host if request.client else ''
-        if self.config.proxy.trusted_proxies and _is_ip_in_networks(direct_ip, self.config.proxy.trusted_proxies):
-            return request.headers.get('x-forwarded-proto', request.url.scheme)
-        return request.url.scheme
-
     def _add_security_headers(self, response: Response, request: Request | None = None) -> Response:
         """Add security headers to a response."""
-        for key, value in _SECURITY_HEADERS.items():
+        for key, value in SECURITY_HEADERS.items():
             if key.lower() not in response.headers:
                 response.headers[key] = value
-        if request is not None and self._get_scheme(request) == 'https':
-            key, value = _COOP_HEADER
+        if request is not None and _get_request_scheme(request, self.config.proxy.trusted_proxies) == 'https':
+            key, value = COOP_HEADER
             if key.lower() not in response.headers:
                 response.headers[key] = value
         # Preserve any existing CSP (e.g. nonce from login form) rather than overwriting
@@ -278,8 +238,6 @@ class LDAPAuthMiddleware(BaseHTTPMiddleware):
                 "style-src 'self'; img-src 'self' data:; font-src 'self' data:"
             )
             response.headers['Content-Security-Policy'] = csp
-        if 'permissions-policy' not in {k.lower() for k in response.headers}:
-            response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=(), interest-cohort=()'
         if self.config.proxy.secure_cookies and self.config.proxy.hsts_max_age > 0:
             response.headers['Strict-Transport-Security'] = (
                 f'max-age={self.config.proxy.hsts_max_age}; includeSubDomains'

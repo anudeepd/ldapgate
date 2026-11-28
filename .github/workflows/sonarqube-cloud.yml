@@ -1,0 +1,54 @@
+name: SonarQube Cloud
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+jobs:
+  analyze:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Run Python tests with coverage
+        run: |
+          mkdir -p coverage
+          uv run --frozen pytest --cov=ldapgate --cov-branch --cov-report=term-missing --cov-report=xml:coverage/python-coverage.xml --cov-fail-under=100 -q
+
+      - name: Authenticate to SonarQube Cloud
+        id: sonar-auth
+        uses: SonarSource/sonarqube-auth-action@v1
+
+      - name: SonarQube Cloud scan
+        uses: SonarSource/sonarqube-scan-action@v7
+        with:
+          skipSignatureVerification: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Wait for SonarQube Cloud quality gate
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        with:
+          pollingTimeoutSec: 600
+
+      - name: Require 100% coverage and zero duplication
+        run: node scripts/check-sonar-quality.mjs
+        env:
+          SONAR_PROJECT_KEY: ${{ steps.sonar-auth.outputs.project-key }}

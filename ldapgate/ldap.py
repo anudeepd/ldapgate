@@ -98,6 +98,32 @@ def _build_tls(config: LDAPSettings) -> Tls | None:
     )
 
 
+def _open_bound_connection(
+    server: Server,
+    config: LDAPSettings,
+    *,
+    user: str,
+    password: str,
+    auto_referrals: bool | None = None,
+) -> Connection:
+    """Open, optionally STARTTLS, and bind one LDAP connection."""
+    if auto_referrals is None:
+        auto_referrals = config.follow_referrals and not config.referral_allowed_hosts
+    conn = Connection(
+        server,
+        user=user,
+        password=password,
+        raise_exceptions=True,
+        auto_referrals=auto_referrals,
+        receive_timeout=config.timeout,
+    )
+    conn.open()
+    if config.use_starttls:
+        conn.start_tls()
+    conn.bind()
+    return conn
+
+
 class _LDAPConnectionPool:
     """Bounded pool of reusable service-account LDAP connections."""
 
@@ -110,20 +136,12 @@ class _LDAPConnectionPool:
         self._semaphore = threading.BoundedSemaphore(config.pool_size)
 
     def _open_connection(self) -> Connection:
-        _auto_ref = self.config.follow_referrals and not self.config.referral_allowed_hosts
-        conn = Connection(
+        return _open_bound_connection(
             self.server,
+            self.config,
             user=self.config.bind_dn,
             password=self.config.bind_password.get_secret_value(),
-            raise_exceptions=True,
-            auto_referrals=_auto_ref,
-            receive_timeout=self.config.timeout,
         )
-        conn.open()
-        if self.config.use_starttls:
-            conn.start_tls()
-        conn.bind()
-        return conn
 
     def _get_conn(self) -> Connection:
         if not self._semaphore.acquire(timeout=self.config.timeout):
@@ -246,20 +264,12 @@ class LDAPAuthenticator:
 
     def _connect(self, user: str, password: str) -> Connection:
         """Open a bound LDAP connection, applying STARTTLS if configured."""
-        _auto_ref = self.config.follow_referrals and not self.config.referral_allowed_hosts
-        conn = Connection(
+        return _open_bound_connection(
             self.server,
+            self.config,
             user=user,
             password=password,
-            raise_exceptions=True,
-            auto_referrals=_auto_ref,
-            receive_timeout=self.config.timeout,
         )
-        conn.open()
-        if self.config.use_starttls:
-            conn.start_tls()
-        conn.bind()
-        return conn
 
     def _is_referral_allowed(self, hostname: str) -> bool:
         """Check if a referral host is in the allowed list (case-insensitive)."""
@@ -302,18 +312,13 @@ class LDAPAuthenticator:
                     get_info=NONE,
                     tls=self.tls,
                 )
-                ref_conn = Connection(
+                ref_conn = _open_bound_connection(
                     ref_server,
+                    self.config,
                     user=self.config.bind_dn,
                     password=self.config.bind_password.get_secret_value(),
-                    raise_exceptions=True,
                     auto_referrals=False,
-                    receive_timeout=self.config.timeout,
                 )
-                ref_conn.open()
-                if self.config.use_starttls:
-                    ref_conn.start_tls()
-                ref_conn.bind()
                 ref_base = parsed.path.lstrip('/') if parsed.path else search_base
                 ref_conn.search(
                     search_base=ref_base,

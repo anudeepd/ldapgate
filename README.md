@@ -64,6 +64,16 @@ proxy:
 
 All settings can also be provided via environment variables using `__` as a separator — e.g. `LDAP__URL`, `PROXY__SECRET_KEY`.
 
+### HTTP and HTTPS deployments
+
+`proxy.secure_cookies` is an explicit deployment choice:
+
+- **Plain HTTP:** set it to `false`. LDAPGate accepts the connection, issues a host cookie without the `Secure` attribute, and does not send HSTS.
+- **HTTPS:** keep it at `true`. LDAPGate requires HTTPS, issues a `__Host-` cookie with `Secure`, and sends HSTS.
+- **TLS terminated by a reverse proxy:** keep it at `true` and add the proxy address to `proxy.trusted_proxies`. LDAPGate trusts `X-Forwarded-Proto` only from those addresses.
+
+The same login, logout, Basic auth, WebDAV, and session flows run in every mode. The sample configuration defaults to HTTPS; change one setting for an HTTP deployment.
+
 ## Corporate / Active Directory setup
 
 For corp environments with internal CAs where cert validation isn't feasible:
