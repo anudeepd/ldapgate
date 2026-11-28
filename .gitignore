@@ -28,6 +28,7 @@ MANIFEST
 # pytest
 .pytest_cache/
 .coverage
+coverage/
 htmlcov/
 
 # IDE
