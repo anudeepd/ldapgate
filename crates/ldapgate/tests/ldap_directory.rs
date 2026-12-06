@@ -36,9 +36,9 @@ entries:
   - dn: "dc=example,dc=com"
     objectClass: ["top", "domain"]
     dc: "example"
-  - dn: "cn=svc-xwing,dc=example,dc=com"
+  - dn: "cn=svc-app,dc=example,dc=com"
     objectClass: ["top", "person", "inetOrgPerson"]
-    cn: "svc-xwing"
+    cn: "svc-app"
     sn: "Service"
     userPassword: "service-password"
   - dn: "ou=users,dc=example,dc=com"
@@ -57,9 +57,9 @@ entries:
     cn: "Bob Example"
     sn: "Example"
     userPassword: "bob-secret"
-  - dn: "cn=xwing-users,dc=example,dc=com"
+  - dn: "cn=app-users,dc=example,dc=com"
     objectClass: ["top", "groupOfNames"]
-    cn: "xwing-users"
+    cn: "app-users"
     member: ["uid=alice,ou=users,dc=example,dc=com"]
 "#;
 
@@ -67,11 +67,11 @@ fn config(url: &str) -> LdapConfig {
     serde_yaml::from_str(&format!(
         r#"
 url: {url}
-bind_dn: "cn=svc-xwing,dc=example,dc=com"
+bind_dn: "cn=svc-app,dc=example,dc=com"
 bind_password: "service-password"
 base_dn: "dc=example,dc=com"
 user_filter: "(uid={{username}})"
-group_dn: "cn=xwing-users,dc=example,dc=com"
+group_dn: "cn=app-users,dc=example,dc=com"
 timeout: 5
 block_plaintext_ldap: false
 pool_size: 2
@@ -803,7 +803,7 @@ fn alice_entry() -> ScriptedEntry {
         &[
             ("cn", &["Alice Example"]),
             ("displayName", &["Alice Example"]),
-            ("memberOf", &["cn=xwing-users,dc=example,dc=com"]),
+            ("memberOf", &["cn=app-users,dc=example,dc=com"]),
         ],
     )
 }
@@ -848,7 +848,7 @@ async fn a_failing_group_search_rejects_the_login() {
     ])
     .await;
     let mut config = scripted_config(&server.url);
-    config.group_dn = Some("cn=xwing-users,dc=example,dc=com".to_string());
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     let directory = LdapDirectory::new(config).unwrap();
     assert!(matches!(
         directory.authenticate("alice", "alice-secret").await,
@@ -865,7 +865,7 @@ async fn a_missing_group_entry_is_not_a_membership() {
     ])
     .await;
     let mut config = scripted_config(&server.url);
-    config.group_dn = Some("cn=xwing-users,dc=example,dc=com".to_string());
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     let directory = LdapDirectory::new(config).unwrap();
     assert!(matches!(
         directory.authenticate("alice", "alice-secret").await,
@@ -876,7 +876,7 @@ async fn a_missing_group_entry_is_not_a_membership() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fallback_group_search_accepts_unique_member() {
     let group = ScriptedEntry::new(
-        "cn=xwing-users,dc=example,dc=com",
+        "cn=app-users,dc=example,dc=com",
         &[("uniqueMember", &["uid=alice,ou=users,dc=example,dc=com"])],
     );
     let server = ScriptedLdap::start(vec![
@@ -886,7 +886,7 @@ async fn a_fallback_group_search_accepts_unique_member() {
     ])
     .await;
     let mut config = scripted_config(&server.url);
-    config.group_dn = Some("cn=xwing-users,dc=example,dc=com".to_string());
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     config.follow_referrals = true;
     config.referral_allowed_hosts = vec!["127.0.0.1".to_string()];
     let directory = LdapDirectory::new(config).unwrap();
@@ -900,18 +900,18 @@ async fn a_fallback_group_search_accepts_unique_member() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_referral_can_supply_the_membership_entry() {
     let target = ScriptedLdap::start(vec![Reply::Entries(vec![ScriptedEntry::new(
-        "cn=xwing-users,dc=example,dc=com",
+        "cn=app-users,dc=example,dc=com",
         &[("member", &["uid=alice,ou=users,dc=example,dc=com"])],
     )])])
     .await;
     let server = ScriptedLdap::start(vec![
         Reply::Entries(vec![alice_entry()]),
         Reply::Referral("ldap://not-allowed.invalid/dc=example,dc=com".to_string()),
-        Reply::Referral(format!("{}/cn=xwing-users,dc=example,dc=com", target.url)),
+        Reply::Referral(format!("{}/cn=app-users,dc=example,dc=com", target.url)),
     ])
     .await;
     let mut config = scripted_config(&server.url);
-    config.group_dn = Some("cn=xwing-users,dc=example,dc=com".to_string());
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     config.follow_referrals = true;
     config.referral_allowed_hosts = vec!["127.0.0.1".to_string()];
     let directory = LdapDirectory::new(config).unwrap();
@@ -964,7 +964,7 @@ async fn a_failing_fallback_referral_still_rejects() {
     ])
     .await;
     let mut config = scripted_config(&server.url);
-    config.group_dn = Some("cn=xwing-users,dc=example,dc=com".to_string());
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     config.follow_referrals = true;
     config.referral_allowed_hosts = vec!["127.0.0.1".to_string()];
     let directory = LdapDirectory::new(config).unwrap();
@@ -978,7 +978,7 @@ async fn a_failing_fallback_referral_still_rejects() {
 async fn a_dropped_group_search_rejects_the_login() {
     let server = ScriptedLdap::start(vec![Reply::Entries(vec![alice_entry()]), Reply::Drop]).await;
     let mut config = scripted_config(&server.url);
-    config.group_dn = Some("cn=xwing-users,dc=example,dc=com".to_string());
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     let directory = LdapDirectory::new(config).unwrap();
     assert!(matches!(
         directory.authenticate("alice", "alice-secret").await,
@@ -995,7 +995,7 @@ async fn a_referral_search_that_drops_is_ignored() {
     ])
     .await;
     let mut config = scripted_config(&server.url);
-    config.group_dn = Some("cn=xwing-users,dc=example,dc=com".to_string());
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     config.follow_referrals = true;
     config.referral_allowed_hosts = vec!["127.0.0.1".to_string()];
     let directory = LdapDirectory::new(config).unwrap();
@@ -1014,7 +1014,7 @@ async fn a_referral_search_with_an_error_is_ignored() {
     ])
     .await;
     let mut config = scripted_config(&server.url);
-    config.group_dn = Some("cn=xwing-users,dc=example,dc=com".to_string());
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     config.follow_referrals = true;
     config.referral_allowed_hosts = vec!["127.0.0.1".to_string()];
     let directory = LdapDirectory::new(config).unwrap();
@@ -1033,7 +1033,7 @@ async fn a_dropped_fallback_group_search_rejects() {
     ])
     .await;
     let mut config = scripted_config(&server.url);
-    config.group_dn = Some("cn=xwing-users,dc=example,dc=com".to_string());
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     let directory = LdapDirectory::new(config).unwrap();
     assert!(matches!(
         directory.authenticate("alice", "alice-secret").await,

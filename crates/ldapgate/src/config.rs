@@ -914,10 +914,10 @@ proxy:
     fn secure_cookie_name_gets_the_host_prefix_once() {
         let body = yaml("", "").replace(
             "secure_cookies: false",
-            "secure_cookies: true\n  session_cookie_name: __Host-xwing",
+            "secure_cookies: true\n  session_cookie_name: __Host-ldapgate",
         );
         let config = Config::from_yaml(&body).unwrap();
-        assert_eq!(config.proxy.secure_cookie_name(), "__Host-xwing");
+        assert_eq!(config.proxy.secure_cookie_name(), "__Host-ldapgate");
     }
 
     #[test]
