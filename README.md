@@ -76,7 +76,7 @@ login, logout, and challenge requests before your handlers see them.
 ## Configuration
 
 The file is compatible with the LDAPGate `ldap:` and `proxy:` sections. See
-[`ldapgate.yaml.example`](ldapgate.yaml.example) for every option.
+[`ldapgate.yaml.example`](crates/ldapgate/ldapgate.yaml.example) for every option.
 
 ```yaml
 ldap:
