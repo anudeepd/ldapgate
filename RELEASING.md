@@ -11,7 +11,7 @@
    cargo publish --dry-run -p ldapgate
    ```
 
-3. Commit the version bump and tag it, for example `v0.1.0`.
+3. Commit the version bump and tag it, for example `rust-v0.1.0`.
 4. Publish to crates.io:
 
    ```bash
