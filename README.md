@@ -29,6 +29,12 @@ authentication runs as an outer Axum layer.
 cargo add ldapgate
 ```
 
+Until the first crates.io release, depend on the Rust branch:
+
+```toml
+ldapgate = { git = "https://github.com/anudeepd/ldapgate", branch = "rust" }
+```
+
 ## Use
 
 ```rust,no_run
