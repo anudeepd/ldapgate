@@ -818,7 +818,7 @@ mod tests {
     async fn static_directory_authenticates_and_groups() {
         let directory = StaticDirectory::new()
             .with_user("Alice", "secret")
-            .with_group("alice", "CN=xwing,DC=example,DC=com");
+            .with_group("alice", "CN=app,DC=example,DC=com");
         let user = directory.authenticate("ALICE", "secret").await.unwrap();
         assert_eq!(user.username, "alice");
         assert_eq!(user.groups.len(), 1);

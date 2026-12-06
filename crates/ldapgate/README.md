@@ -8,12 +8,18 @@ listener, and authentication runs as an outer Axum layer.
 
 ## Use
 
+Until the first crates.io release, depend on the Rust branch:
+
+```toml
+ldapgate = { git = "https://github.com/anudeepd/ldapgate", branch = "rust" }
+```
+
 ```rust,no_run
 use axum::{Router, routing::get};
 use ldapgate::{AuthState, middleware};
 
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let auth = AuthState::from_path("/etc/xwing/ldapgate.yaml")?;
+let auth = AuthState::from_path("/etc/ldapgate.yaml")?;
 let app: Router = Router::new()
     .route("/", get(|| async { "hello" }))
     .layer(axum::middleware::from_fn_with_state(auth, middleware));
