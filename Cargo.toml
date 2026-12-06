@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/ldapgate"]
+resolver = "3"
