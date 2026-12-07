@@ -38,6 +38,11 @@ ldapgate = { git = "https://github.com/anudeepd/ldapgate", tag = "rust-v0.1.0" }
 `main` is the Rust implementation. The Python implementation is archived on the
 `python` branch.
 
+## Platforms
+
+LDAPGate runs on Linux, macOS, and Windows. TLS and LDAP behavior are
+identical; session and policy files use the platform filesystem.
+
 ## Use
 
 ```rust,no_run
