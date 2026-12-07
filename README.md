@@ -29,11 +29,14 @@ authentication runs as an outer Axum layer.
 cargo add ldapgate
 ```
 
-Until the first crates.io release, depend on the Rust branch:
+Until the first crates.io release, depend on the Rust release tag:
 
 ```toml
-ldapgate = { git = "https://github.com/anudeepd/ldapgate", branch = "rust" }
+ldapgate = { git = "https://github.com/anudeepd/ldapgate", tag = "rust-v0.1.0" }
 ```
+
+`main` is the Rust implementation. The Python implementation is archived on the
+`python` branch.
 
 ## Use
 
