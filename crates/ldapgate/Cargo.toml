@@ -7,7 +7,6 @@ description = "Embedded LDAP authentication middleware for Axum applications"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/anudeepd/ldapgate"
-homepage = "https://github.com/anudeepd/ldapgate"
 documentation = "https://docs.rs/ldapgate"
 keywords = ["ldap", "authentication", "axum", "middleware", "sso"]
 categories = ["authentication", "web-programming::http-server"]

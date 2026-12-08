@@ -754,20 +754,16 @@ mod tests {
         let store = RevocationStore::new(Some(blocker.join("state.json")));
         store.revoke("sid", now_unix().saturating_add(60));
 
-        let locked = dir.path().join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        let mut permissions = std::fs::metadata(&locked).unwrap().permissions();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            let mut permissions = std::fs::metadata(&locked).unwrap().permissions();
             permissions.set_mode(0o500);
-        }
-        std::fs::set_permissions(&locked, permissions).unwrap();
-        let store = RevocationStore::new(Some(locked.join("state.json")));
-        store.revoke("sid", now_unix().saturating_add(60));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, permissions).unwrap();
+            let store = RevocationStore::new(Some(locked.join("state.json")));
+            store.revoke("sid", now_unix().saturating_add(60));
             let mut permissions = std::fs::metadata(&locked).unwrap().permissions();
             permissions.set_mode(0o700);
             std::fs::set_permissions(&locked, permissions).unwrap();
