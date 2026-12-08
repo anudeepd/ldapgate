@@ -187,6 +187,20 @@ pub async fn middleware(
     response
 }
 
+async fn run_auth_op<T, F>(has_disk_state: bool, op: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    if has_disk_state {
+        tokio::task::spawn_blocking(op)
+            .await
+            .expect("blocking auth task")
+    } else {
+        op()
+    }
+}
+
 async fn authenticated_request(
     state: &AuthState,
     mut request: Request,
@@ -223,7 +237,14 @@ async fn authenticated_request(
     if authenticated.is_none()
         && let Some(token) = parse_cookie(request.headers(), state.inner.sessions.cookie_name())
     {
-        match state.inner.sessions.verify(token, &binding) {
+        let sessions = state.inner.sessions.clone();
+        let token_owned = token.to_string();
+        let binding_owned = binding.clone();
+        let verify_result = run_auth_op(sessions.has_shared_state(), move || {
+            sessions.verify(&token_owned, &binding_owned)
+        })
+        .await;
+        match verify_result {
             Ok(claims) => {
                 if state.inner.sessions.needs_refresh(&claims) {
                     let grant = state.inner.sessions.refresh(&claims);
@@ -287,10 +308,18 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
     match *request.method() {
         Method::GET | Method::HEAD => {
             if let Some(token) = parse_cookie(request.headers(), state.inner.sessions.cookie_name())
-                && state.inner.sessions.verify(token, &binding).is_ok()
             {
-                let target = redirect_target(request.uri().query(), "/");
-                return redirect(&target);
+                let sessions = state.inner.sessions.clone();
+                let token_owned = token.to_string();
+                let binding_owned = binding.clone();
+                let valid = run_auth_op(sessions.has_shared_state(), move || {
+                    sessions.verify(&token_owned, &binding_owned).is_ok()
+                })
+                .await;
+                if valid {
+                    let target = redirect_target(request.uri().query(), "/");
+                    return redirect(&target);
+                }
             }
             let target = redirect_target(request.uri().query(), "/");
             let error = query_error(request.uri().query());
@@ -348,7 +377,13 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
                     &binding,
                 );
             }
-            if state.inner.rate.check(&client.ip, username).is_err() {
+            let rate_check = {
+                let rate = state.inner.rate.clone();
+                let ip = client.ip.clone();
+                let user = username.to_string();
+                run_auth_op(rate.has_shared_state(), move || rate.check(&ip, &user)).await
+            };
+            if rate_check.is_err() {
                 warn!(ip = %client.ip, "login locked out");
                 return login_response(
                     state,
@@ -363,7 +398,13 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
                 || username.len() > 256
                 || password.len() > 1024
             {
-                state.inner.rate.record_failure(&client.ip, username);
+                let rate = state.inner.rate.clone();
+                let ip = client.ip.clone();
+                let user = username.to_string();
+                run_auth_op(rate.has_shared_state(), move || {
+                    rate.record_failure(&ip, &user)
+                })
+                .await;
                 return login_response(
                     state,
                     StatusCode::OK,
@@ -374,10 +415,21 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
             }
             match state.inner.directory.authenticate(username, password).await {
                 Ok(user) => {
-                    state.inner.rate.record_success(&client.ip, username);
-                    if let Some(old) = old_session.as_deref() {
-                        state.inner.sessions.revoke_token(old);
-                    }
+                    let rate = state.inner.rate.clone();
+                    let sessions = state.inner.sessions.clone();
+                    let ip = client.ip.clone();
+                    let user_owned = username.to_string();
+                    let old = old_session.clone();
+                    run_auth_op(
+                        rate.has_shared_state() || sessions.has_shared_state(),
+                        move || {
+                            rate.record_success(&ip, &user_owned);
+                            if let Some(old) = old.as_deref() {
+                                sessions.revoke_token(old);
+                            }
+                        },
+                    )
+                    .await;
                     let grant = match state.inner.sessions.issue(&user.username, &binding) {
                         Ok(grant) => grant,
                         Err(error) => {
@@ -406,7 +458,13 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
                 Err(DirectoryError::InvalidCredentials) => {
                     let log_user = username_log(&state.inner.config.proxy, username);
                     debug!(user = %log_user, ip = %client.ip, "login failed");
-                    state.inner.rate.record_failure(&client.ip, username);
+                    let rate = state.inner.rate.clone();
+                    let ip = client.ip.clone();
+                    let user_owned = username.to_string();
+                    run_auth_op(rate.has_shared_state(), move || {
+                        rate.record_failure(&ip, &user_owned)
+                    })
+                    .await;
                     login_response(
                         state,
                         StatusCode::OK,
@@ -449,7 +507,12 @@ async fn logout_route(state: &AuthState, request: Request) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(token) = parse_cookie(request.headers(), state.inner.sessions.cookie_name()) {
-        state.inner.sessions.revoke_token(token);
+        let sessions = state.inner.sessions.clone();
+        let token_owned = token.to_string();
+        run_auth_op(sessions.has_shared_state(), move || {
+            sessions.revoke_token(&token_owned)
+        })
+        .await;
     }
     let mut response = redirect(&state.inner.config.proxy.login_path);
     response.headers_mut().append(
@@ -475,11 +538,27 @@ async fn basic_auth(
     if username.is_empty() || password.is_empty() || username.len() > 256 || password.len() > 1024 {
         return Err(DirectoryError::InvalidCredentials);
     }
-    if state.inner.rate.check(&client.ip, username).is_err() {
+    let key = hash_header(credentials);
+    let (rate_locked, user_revoked) = {
+        let rate = state.inner.rate.clone();
+        let sessions = state.inner.sessions.clone();
+        let ip = client.ip.clone();
+        let user = username.to_string();
+        run_auth_op(
+            rate.has_shared_state() || sessions.has_shared_state(),
+            move || {
+                (
+                    rate.check(&ip, &user).is_err(),
+                    sessions.is_user_revoked(&user),
+                )
+            },
+        )
+        .await
+    };
+    if rate_locked {
         return Err(DirectoryError::InvalidCredentials);
     }
-    let key = hash_header(credentials);
-    if state.inner.sessions.is_user_revoked(username) {
+    if user_revoked {
         state.inner.basic_cache.remove(&key);
         return Err(DirectoryError::InvalidCredentials);
     }
@@ -492,12 +571,24 @@ async fn basic_auth(
         Ok(user) => user,
         Err(error) => {
             if matches!(error, DirectoryError::InvalidCredentials) {
-                state.inner.rate.record_failure(&client.ip, username);
+                let rate = state.inner.rate.clone();
+                let ip = client.ip.clone();
+                let user = username.to_string();
+                run_auth_op(rate.has_shared_state(), move || {
+                    rate.record_failure(&ip, &user)
+                })
+                .await;
             }
             return Err(error);
         }
     };
-    state.inner.rate.record_success(&client.ip, username);
+    let rate = state.inner.rate.clone();
+    let ip = client.ip.clone();
+    let user_owned = username.to_string();
+    run_auth_op(rate.has_shared_state(), move || {
+        rate.record_success(&ip, &user_owned)
+    })
+    .await;
     let auth_user = AuthUser {
         username: user.username,
         display_name: user.display_name,

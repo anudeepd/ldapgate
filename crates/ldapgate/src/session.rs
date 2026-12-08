@@ -254,6 +254,10 @@ impl SessionManager {
         &self.cookie_name
     }
 
+    pub fn has_shared_state(&self) -> bool {
+        self.revocation.has_shared_state()
+    }
+
     pub fn csrf_token(&self, ttl: Duration, client_binding: &str) -> String {
         let payload = serde_json::json!({
             "p": "csrf",

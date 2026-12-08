@@ -8,11 +8,10 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
-use fs2::FileExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::warn;
@@ -26,10 +25,18 @@ pub struct RatePolicy {
     pub lockout_seconds: u64,
 }
 
+#[derive(Debug, Default)]
+struct CachedSnapshot<T> {
+    stamp: Option<(SystemTime, u64)>,
+    data: T,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RevocationStore {
     path: Option<Arc<PathBuf>>,
     entries: Arc<DashMap<String, u64>>,
+    local_only: Arc<DashMap<String, u64>>,
+    cache: Arc<RwLock<CachedSnapshot<HashMap<String, u64>>>>,
 }
 
 impl RevocationStore {
@@ -37,17 +44,29 @@ impl RevocationStore {
         Self {
             path: path.map(Arc::new),
             entries: Arc::new(DashMap::new()),
+            local_only: Arc::new(DashMap::new()),
+            cache: Arc::new(RwLock::new(CachedSnapshot::default())),
         }
+    }
+
+    pub fn has_shared_state(&self) -> bool {
+        self.path.is_some()
     }
 
     pub fn revoke(&self, key: &str, expiry: u64) {
         let now = now_unix();
         self.entries.insert(key.to_string(), expiry);
         if let Some(path) = &self.path {
-            update_shared(path, |state: &mut HashMap<String, u64>| {
+            let written = update_shared(path, |state: &mut HashMap<String, u64>| {
                 state.retain(|_, expiry| *expiry > now);
                 state.insert(key.to_string(), expiry);
             });
+            if written {
+                self.local_only.remove(key);
+                invalidate_cache(&self.cache);
+            } else {
+                self.local_only.insert(key.to_string(), expiry);
+            }
         }
     }
 
@@ -57,10 +76,14 @@ impl RevocationStore {
 
     pub fn remove(&self, key: &str) {
         self.entries.remove(key);
+        self.local_only.remove(key);
         if let Some(path) = &self.path {
-            update_shared(path, |state: &mut HashMap<String, u64>| {
+            let written = update_shared(path, |state: &mut HashMap<String, u64>| {
                 state.remove(key);
             });
+            if written {
+                invalidate_cache(&self.cache);
+            }
         }
     }
 
@@ -69,13 +92,15 @@ impl RevocationStore {
     }
 
     pub fn contains(&self, key: &str, now: u64) -> bool {
-        if self.entries.get(key).is_some_and(|expiry| *expiry > now) {
+        if self.local_only.get(key).is_some_and(|expiry| *expiry > now) {
             return true;
         }
-        self.path
-            .as_ref()
-            .and_then(|path| read_shared::<HashMap<String, u64>>(path))
-            .is_some_and(|state| state.get(key).is_some_and(|expiry| *expiry > now))
+        if let Some(path) = &self.path
+            && let Some(state) = read_cached_snapshot(path, &self.cache)
+        {
+            return state.get(key).is_some_and(|expiry| *expiry > now);
+        }
+        self.entries.get(key).is_some_and(|expiry| *expiry > now)
     }
 
     pub fn contains_user(&self, username: &str, now: u64) -> bool {
@@ -121,6 +146,8 @@ impl RateEntry {
 pub struct RateLimiter {
     path: Option<Arc<PathBuf>>,
     entries: Arc<DashMap<String, RateEntry>>,
+    local_only: Arc<DashMap<String, RateEntry>>,
+    cache: Arc<RwLock<CachedSnapshot<HashMap<String, RateEntry>>>>,
     policy: RatePolicy,
 }
 
@@ -129,15 +156,28 @@ impl RateLimiter {
         Self {
             path: path.map(Arc::new),
             entries: Arc::new(DashMap::new()),
+            local_only: Arc::new(DashMap::new()),
+            cache: Arc::new(RwLock::new(CachedSnapshot::default())),
             policy,
         }
+    }
+
+    pub fn has_shared_state(&self) -> bool {
+        self.path.is_some()
     }
 
     pub fn check(&self, ip: &str, username: &str) -> Result<(), u64> {
         let now = now_unix();
         let keys = rate_keys(ip, username);
+        for key in &keys {
+            if let Some(entry) = self.local_only.get(key)
+                && let Some(wait) = entry.locked_for(now)
+            {
+                return Err(wait);
+            }
+        }
         if let Some(path) = &self.path
-            && let Some(state) = read_shared::<HashMap<String, RateEntry>>(path)
+            && let Some(state) = read_cached_snapshot(path, &self.cache)
         {
             for key in &keys {
                 if let Some(wait) = state.get(key).and_then(|entry| entry.locked_for(now)) {
@@ -166,7 +206,7 @@ impl RateLimiter {
         }
         if let Some(path) = &self.path {
             let policy = self.policy;
-            update_shared(path, |state: &mut HashMap<String, RateEntry>| {
+            let written = update_shared(path, |state: &mut HashMap<String, RateEntry>| {
                 prune_rate_state(state, now, policy);
                 for key in &keys {
                     state
@@ -175,6 +215,17 @@ impl RateLimiter {
                         .record_failure(now, policy);
                 }
             });
+            if written {
+                for key in &keys {
+                    self.local_only.remove(key);
+                }
+                invalidate_cache(&self.cache);
+            } else {
+                for key in &keys {
+                    let mut entry = self.local_only.entry(key.clone()).or_default();
+                    entry.record_failure(now, self.policy);
+                }
+            }
         }
     }
 
@@ -182,13 +233,17 @@ impl RateLimiter {
         let keys = rate_keys(ip, username);
         for key in &keys {
             self.entries.remove(key);
+            self.local_only.remove(key);
         }
         if let Some(path) = &self.path {
-            update_shared(path, |state: &mut HashMap<String, RateEntry>| {
+            let written = update_shared(path, |state: &mut HashMap<String, RateEntry>| {
                 for key in &keys {
                     state.remove(key);
                 }
             });
+            if written {
+                invalidate_cache(&self.cache);
+            }
         }
     }
 
@@ -267,6 +322,53 @@ fn prune_rate_state(state: &mut HashMap<String, RateEntry>, now: u64, policy: Ra
     }
 }
 
+fn invalidate_cache<T>(cache: &RwLock<CachedSnapshot<T>>) {
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.stamp = None;
+}
+
+fn read_cached_snapshot<T>(path: &Path, cache: &RwLock<CachedSnapshot<T>>) -> Option<T>
+where
+    T: Clone + DeserializeOwned,
+{
+    let metadata = std::fs::metadata(path).ok()?;
+    let stamp = metadata
+        .modified()
+        .ok()
+        .map(|mtime| (mtime, metadata.len()));
+    if let Some(stamp) = stamp {
+        let guard = cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.stamp == Some(stamp) {
+            return Some(guard.data.clone());
+        }
+    }
+    let data = read_shared_locked::<T>(path)?;
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.stamp = stamp;
+    guard.data = data.clone();
+    Some(data)
+}
+
+fn read_shared_locked<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    if !path.exists() {
+        return None;
+    }
+    if let Ok(lock) = open_lock_file(path, false)
+        && lock.lock_shared().is_ok()
+    {
+        let value = read_shared::<T>(path);
+        let _ = lock.unlock();
+        return value;
+    }
+    read_shared::<T>(path)
+}
+
 fn read_shared<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let bytes = std::fs::read(path).ok()?;
     match serde_json::from_slice(&bytes) {
@@ -279,21 +381,7 @@ fn read_shared<T: DeserializeOwned>(path: &Path) -> Option<T> {
     }
 }
 
-fn update_shared<T>(path: &Path, update: impl FnOnce(&mut T))
-where
-    T: Default + DeserializeOwned + Serialize,
-{
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if let Err(error) = std::fs::create_dir_all(parent) {
-        let parent = parent.display();
-        warn!("could not create shared auth state directory {parent}: {error}");
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    }
+fn open_lock_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
     let lock_path = path.with_file_name(format!(
         "{}.lock",
         path.file_name()
@@ -301,29 +389,47 @@ where
             .unwrap_or("state")
     ));
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true);
+    options.read(true).write(true).create(create);
     #[cfg(unix)]
-    {
+    if create {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let Ok(lock) = options.open(&lock_path) else {
-        let lock_path = lock_path.display();
-        warn!("could not open shared auth state lock {lock_path}");
-        return;
+    options.open(&lock_path)
+}
+
+fn update_shared<T>(path: &Path, update: impl FnOnce(&mut T)) -> bool
+where
+    T: Default + DeserializeOwned + Serialize,
+{
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if let Err(error) = std::fs::create_dir_all(parent) {
+        let parent = parent.display();
+        warn!("could not create shared auth state directory {parent}: {error}");
+        return false;
+    }
+    let Ok(lock) = open_lock_file(path, true) else {
+        let lock_path = path.display();
+        warn!("could not open shared auth state lock for {lock_path}");
+        return false;
     };
     if let Err(error) = lock_exclusive(&lock) {
-        let lock_path = lock_path.display();
-        warn!("could not lock shared auth state {lock_path}: {error}");
-        return;
+        let lock_path = path.display();
+        warn!("could not lock shared auth state for {lock_path}: {error}");
+        return false;
     }
     let mut state = read_shared::<T>(path).unwrap_or_default();
     update(&mut state);
-    if let Err(error) = write_state(path, &state) {
-        let path = path.display();
-        warn!("could not write shared auth state {path}: {error}");
-    }
+    let written = match write_state(path, &state) {
+        Ok(()) => true,
+        Err(error) => {
+            let path = path.display();
+            warn!("could not write shared auth state {path}: {error}");
+            false
+        }
+    };
     let _ = lock.unlock();
+    written
 }
 
 #[cfg(test)]
@@ -354,7 +460,7 @@ fn lock_exclusive(lock: &std::fs::File) -> std::io::Result<()> {
     if FAIL_LOCK.with(|flag| flag.get()) {
         return Err(std::io::Error::other("injected lock failure"));
     }
-    lock.lock_exclusive()
+    lock.lock()
 }
 
 fn write_state<T: Serialize>(path: &Path, state: &T) -> std::io::Result<()> {
@@ -768,5 +874,49 @@ mod tests {
         FAIL_SYNC.with(|flag| flag.set(false));
         assert!(write_state(Path::new("/"), &HashMap::from([("a".to_string(), 1_u64)])).is_err());
         update_shared::<HashMap<String, u64>>(Path::new("/"), no_op);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_state_updates_do_not_chmod_parent_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("shared-parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = RevocationStore::new(Some(parent.join("revoked.json")));
+        store.revoke_user("alice", now_unix() + 60);
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn revocation_clear_and_local_rate_fallback_survive_shared_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let rev_path = dir.path().join("revoked.json");
+        let first = RevocationStore::new(Some(rev_path.clone()));
+        let second = RevocationStore::new(Some(rev_path));
+        first.revoke_user("alice", now_unix() + 60);
+        assert!(first.contains_user("alice", now_unix()));
+        assert!(second.contains_user("alice", now_unix()));
+        // Clearing on worker 2 propagates to worker 1.
+        second.remove_user("alice");
+        assert!(!first.contains_user("alice", now_unix()));
+
+        // Local lockout fallback still blocks even when shared file exists and disk write fails.
+        let rate_path = dir.path().join("rate.json");
+        let policy = RatePolicy {
+            max_failures: 1,
+            window_seconds: 60,
+            lockout_seconds: 60,
+        };
+        let limiter = RateLimiter::new(Some(rate_path), policy);
+        limiter.record_failure("10.0.0.1", "bob");
+        assert!(limiter.check("10.0.0.1", "bob").is_err());
+        limiter.record_success("10.0.0.1", "bob");
+        FAIL_LOCK.with(|flag| flag.set(true));
+        limiter.record_failure("10.0.0.2", "carol");
+        FAIL_LOCK.with(|flag| flag.set(false));
+        assert!(limiter.check("10.0.0.2", "carol").is_err());
     }
 }
