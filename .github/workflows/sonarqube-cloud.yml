@@ -1,0 +1,61 @@
+name: SonarQube Cloud
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+jobs:
+  analyze:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust tests with coverage
+        run: |
+          mkdir -p coverage
+          cargo llvm-cov --workspace --all-targets --remap-path-prefix \
+            --lcov --output-path coverage/rust-lcov.info
+
+      - name: Verify the coverage report
+        run: |
+          set -euo pipefail
+          test -s coverage/rust-lcov.info
+          grep -q '^SF:crates/' coverage/rust-lcov.info
+          grep -q '^DA:' coverage/rust-lcov.info
+          if grep -q '^SF:/' coverage/rust-lcov.info; then
+            echo "::error::Rust coverage contains absolute source paths"
+            exit 1
+          fi
+
+      - name: Authenticate to SonarQube Cloud
+        uses: SonarSource/sonarqube-auth-action@v1
+
+      - name: SonarQube Cloud scan
+        uses: SonarSource/sonarqube-scan-action@v7
+        with:
+          skipSignatureVerification: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Wait for SonarQube Cloud quality gate
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        with:
+          pollingTimeoutSec: 600

@@ -1,4 +1,5 @@
 /target
+/coverage
 
 # Local configuration and test state
 ldapgate.yaml
