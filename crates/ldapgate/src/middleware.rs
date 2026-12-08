@@ -1066,7 +1066,7 @@ mod tests {
 
     #[test]
     fn same_origin_requires_origin_and_referer() {
-        let config: ProxyConfig = serde_yaml::from_str(
+        let config: ProxyConfig = serde_norway::from_str(
             "secret_key: p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\nsecure_cookies: false\n",
         )
         .unwrap();
@@ -1110,7 +1110,7 @@ mod tests {
 
     #[test]
     fn username_log_masks_and_unmasks() {
-        let mut config: ProxyConfig = serde_yaml::from_str(
+        let mut config: ProxyConfig = serde_norway::from_str(
             "secret_key: p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\nsecure_cookies: false\n",
         )
         .unwrap();
@@ -1144,7 +1144,7 @@ mod tests {
 
     #[test]
     fn origin_and_host_helpers_cover_edge_cases() {
-        let mut config: ProxyConfig = serde_yaml::from_str(
+        let mut config: ProxyConfig = serde_norway::from_str(
             "secret_key: p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\nsecure_cookies: false\ntrusted_hosts: [\"files.example\"]\n",
         )
         .unwrap();
@@ -1277,7 +1277,7 @@ mod tests {
         assert!(url_matches_host("https://host", "host:443"));
         assert!(url_matches_host("https://host", "host"));
         assert!(!url_matches_host("https://host:444", "host"));
-        let mut config: ProxyConfig = serde_yaml::from_str(
+        let mut config: ProxyConfig = serde_norway::from_str(
             "secret_key: p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\nsecure_cookies: false\n",
         )
         .unwrap();
@@ -1300,7 +1300,7 @@ mod tests {
     #[test]
     fn login_is_revoked_after_a_token_is_used() {
         let manager = SessionManager::new(
-            &serde_yaml::from_str(
+            &serde_norway::from_str(
                 "secret_key: p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\nsecure_cookies: false\n",
             )
             .unwrap(),
@@ -1398,7 +1398,7 @@ mod tests {
 
     #[test]
     fn same_origin_rejects_a_missing_referer() {
-        let config: ProxyConfig = serde_yaml::from_str(
+        let config: ProxyConfig = serde_norway::from_str(
             "secret_key: p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\nsecure_cookies: false\n",
         )
         .unwrap();
@@ -1516,7 +1516,7 @@ mod tests {
     }
 
     fn raw_config() -> crate::config::Config {
-        serde_yaml::from_str(
+        serde_norway::from_str(
             "ldap:\n  url: ldap://127.0.0.1:1\n  base_dn: dc=example,dc=com\n  user_filter: \"(uid={username})\"\n  allowed_users: [alice]\n  block_plaintext_ldap: false\nproxy:\n  secret_key: p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8\n  secure_cookies: false\n",
         )
         .unwrap()

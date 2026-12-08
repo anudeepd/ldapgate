@@ -2,7 +2,7 @@
 name = "ldapgate"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.89"
 description = "Embedded LDAP authentication middleware for Axum applications"
 license = "MIT"
 readme = "README.md"
@@ -16,12 +16,15 @@ categories = ["authentication", "web-programming::http-server"]
 default = ["axum"]
 axum = ["dep:axum"]
 
+[[test]]
+name = "embedded"
+required-features = ["axum"]
+
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", features = ["http1", "http2", "macros"], optional = true }
 base64 = "0.22"
 dashmap = "6"
-fs2 = "0.4"
 hex = "0.4"
 hmac = "0.12"
 http = "1"
@@ -33,10 +36,10 @@ rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+serde_norway = "0.9"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
@@ -44,6 +47,10 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 http-body-util = "0.1"
 tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
 yamldap = "0.2"
 rcgen = "0.14"
+
+[lints.rust]
+unsafe_code = "forbid"

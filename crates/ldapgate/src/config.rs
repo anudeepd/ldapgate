@@ -33,7 +33,7 @@ pub enum ConfigError {
     Yaml {
         path: PathBuf,
         #[source]
-        source: serde_yaml::Error,
+        source: serde_norway::Error,
     },
     #[error(
         "proxy.secret_key is too weak: use at least {MIN_SECRET_CHARS} random characters and avoid placeholders"
@@ -95,7 +95,7 @@ impl Config {
             path: path.to_path_buf(),
             source,
         })?;
-        let config: Self = serde_yaml::from_str(&text).map_err(|source| ConfigError::Yaml {
+        let config: Self = serde_norway::from_str(&text).map_err(|source| ConfigError::Yaml {
             path: path.to_path_buf(),
             source,
         })?;
@@ -104,7 +104,7 @@ impl Config {
     }
 
     pub fn from_yaml(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = serde_yaml::from_str(text).map_err(|source| ConfigError::Yaml {
+        let config: Self = serde_norway::from_str(text).map_err(|source| ConfigError::Yaml {
             path: PathBuf::from("<inline>"),
             source,
         })?;

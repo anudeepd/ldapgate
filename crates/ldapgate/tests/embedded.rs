@@ -38,7 +38,7 @@ fn config(extra_proxy: &str) -> Config {
     } else {
         "idle_timeout: 300"
     };
-    serde_yaml::from_str(&format!(
+    serde_norway::from_str(&format!(
         r#"
 ldap:
   url: ldap://127.0.0.1:389

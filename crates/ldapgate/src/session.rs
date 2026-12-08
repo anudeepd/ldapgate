@@ -510,7 +510,7 @@ mod tests {
             .cycle()
             .take(crate::config::MIN_SECRET_CHARS)
             .collect();
-        serde_yaml::from_str(&format!(
+        serde_norway::from_str(&format!(
             r#"
 secret_key: {secret}
 session_ttl: 3600

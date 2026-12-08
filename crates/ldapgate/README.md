@@ -8,13 +8,15 @@ listener, and authentication runs as an outer Axum layer.
 
 ## Use
 
-Until the first crates.io release, depend on the Rust branch:
+Until the crate is published to crates.io, depend on a release tag:
 
 ```toml
-ldapgate = { git = "https://github.com/anudeepd/ldapgate", branch = "rust" }
+ldapgate = { git = "https://github.com/anudeepd/ldapgate", tag = "rust-v0.1.0" }
 ```
 
 ```rust,no_run
+use std::net::SocketAddr;
+
 use axum::{Router, routing::get};
 use ldapgate::{AuthState, middleware};
 
@@ -23,6 +25,12 @@ let auth = AuthState::from_path("/etc/ldapgate.yaml")?;
 let app: Router = Router::new()
     .route("/", get(|| async { "hello" }))
     .layer(axum::middleware::from_fn_with_state(auth, middleware));
+let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
+axum::serve(
+    listener,
+    app.into_make_service_with_connect_info::<SocketAddr>(),
+)
+.await?;
 # Ok(())
 # }
 ```
@@ -93,6 +101,9 @@ or when unrestricted referrals are explicitly enabled.
 
 - The login form and Basic challenge protect every path except
   `proxy.static_paths`, login, and logout.
+- Serve the Axum router with `into_make_service_with_connect_info::<SocketAddr>()`
+  so rate limiting, client session binding, and `trusted_proxies` see the real
+  peer address.
 - `secure_cookies: true` requires an HTTPS request or
   `X-Forwarded-Proto: https` from a trusted proxy for every path, including
   static files and health probes. Set `secure_cookies: false` for plain HTTP

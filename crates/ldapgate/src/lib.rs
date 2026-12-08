@@ -5,8 +5,8 @@
 //! login-rendering core from another framework.
 //!
 //! The crate is deliberately in-process: it never proxies file bytes and never
-//! adds a network hop. An application mounts [`middleware`] around its router,
-//! reads the authenticated [`AuthUser`] extension, and keeps its own
+//! adds a network hop. An application mounts the `middleware` layer around its
+//! router, reads the authenticated `AuthUser` extension, and keeps its own
 //! authorization rules.
 
 mod config;

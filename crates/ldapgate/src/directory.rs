@@ -856,7 +856,7 @@ mod tests {
 
     #[test]
     fn referral_targets_enforce_scheme_host_and_tls() {
-        let mut config: LdapConfig = serde_yaml::from_str(
+        let mut config: LdapConfig = serde_norway::from_str(
             r#"
 url: ldaps://dc1.example.com
 base_dn: dc=example,dc=com
@@ -896,7 +896,7 @@ follow_referrals: true
     #[test]
     fn tls_builder_covers_every_file_error_and_success() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config: LdapConfig = serde_yaml::from_str(
+        let mut config: LdapConfig = serde_norway::from_str(
             "url: ldaps://localhost\nbase_dn: dc=example,dc=com\nuser_filter: \"(uid={username})\"\nallowed_users: [alice]\ntls_validate: REQUIRED\n",
         )
         .unwrap();
@@ -1010,7 +1010,7 @@ follow_referrals: true
 
     #[test]
     fn referral_targets_cover_credentials_ports_and_empty_paths() {
-        let mut config: LdapConfig = serde_yaml::from_str(
+        let mut config: LdapConfig = serde_norway::from_str(
             r#"
 url: ldap://dc1.example.com
 base_dn: dc=example,dc=com
@@ -1060,7 +1060,7 @@ block_plaintext_ldap: false
 
     #[test]
     fn settings_enable_starttls_for_plaintext_urls() {
-        let config: LdapConfig = serde_yaml::from_str(
+        let config: LdapConfig = serde_norway::from_str(
             r#"
 url: ldap://dc1.example.com
 base_dn: dc=example,dc=com
@@ -1101,7 +1101,7 @@ use_starttls: true
     }
 
     fn unavailable_config() -> LdapConfig {
-        serde_yaml::from_str(
+        serde_norway::from_str(
             "url: ldap://127.0.0.1:1\nbase_dn: dc=example,dc=com\nuser_filter: \"(uid={username})\"\nallowed_users: [alice]\nblock_plaintext_ldap: false\ntimeout: 1\n",
         )
         .unwrap()

@@ -64,7 +64,7 @@ entries:
 "#;
 
 fn config(url: &str) -> LdapConfig {
-    serde_yaml::from_str(&format!(
+    serde_norway::from_str(&format!(
         r#"
 url: {url}
 bind_dn: "cn=svc-app,dc=example,dc=com"
