@@ -175,10 +175,8 @@ impl LdapDirectory {
             service.release(true).await;
             let count = entries.len();
             if count > 1 {
-                warn!(
-                    count,
-                    "LDAP user_filter returned multiple entries; refusing a login"
-                );
+                let message = "LDAP user_filter returned multiple entries; refusing a login";
+                warn!(count, "{message}");
             }
             return Err(reject(started).await);
         }
