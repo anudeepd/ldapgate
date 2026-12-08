@@ -530,6 +530,37 @@ secure_cookies: false
     }
 
     #[test]
+    fn malformed_token_envelopes_are_rejected() {
+        let manager = SessionManager::new(&proxy()).unwrap();
+
+        assert!(matches!(
+            manager.verify_csrf("payload.!!", ""),
+            Err(SessionError::BadCsrf)
+        ));
+        let signature = URL_SAFE_NO_PAD.encode([0_u8; 32]);
+        assert!(matches!(
+            manager.verify_csrf(&format!("payload.{signature}"), ""),
+            Err(SessionError::BadCsrf)
+        ));
+        let payload = "!!";
+        let signature = URL_SAFE_NO_PAD.encode(manager.sign_bytes(payload.as_bytes()));
+        assert!(matches!(
+            manager.verify_csrf(&format!("{payload}.{signature}"), ""),
+            Err(SessionError::BadCsrf)
+        ));
+
+        assert!(matches!(
+            manager.verify("!!.AAAA", ""),
+            Err(SessionError::Malformed)
+        ));
+        let payload = URL_SAFE_NO_PAD.encode(b"{}");
+        assert!(matches!(
+            manager.verify(&format!("{payload}.!!"), ""),
+            Err(SessionError::Malformed)
+        ));
+    }
+
+    #[test]
     fn idle_sessions_expire() {
         let mut config = proxy();
         config.idle_timeout = 1;
