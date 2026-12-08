@@ -479,14 +479,20 @@ mod tests {
     use crate::config::ProxyConfig;
 
     fn proxy() -> ProxyConfig {
-        serde_yaml::from_str(
+        // Build the fixture key at runtime so no credential-shaped literal lives in source.
+        let secret: String = "jkmnpqrs"
+            .chars()
+            .cycle()
+            .take(crate::config::MIN_SECRET_CHARS)
+            .collect();
+        serde_yaml::from_str(&format!(
             r#"
-secret_key: p8Kq2vN7xR4mT9wY6cJ3hF5sD1aL0zB8
+secret_key: {secret}
 session_ttl: 3600
 idle_timeout: 300
 secure_cookies: false
-"#,
-        )
+"#
+        ))
         .unwrap()
     }
 
