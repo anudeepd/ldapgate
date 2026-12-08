@@ -61,7 +61,7 @@ button:hover{{background:#7c65f2}}
 pub fn safe_redirect(raw: &str) -> String {
     if raw
         .chars()
-        .any(|character| matches!(character, '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\0'))
+        .any(|character| !character.is_ascii() || character.is_ascii_control())
     {
         return "/".to_string();
     }
@@ -117,6 +117,9 @@ mod tests {
         assert_eq!(safe_redirect("/a\\%2e%2e/b"), "/");
         assert_eq!(safe_redirect("/a.%2e/b"), "/");
         assert_eq!(safe_redirect("/a%5cb"), "/");
+        assert_eq!(safe_redirect("/café"), "/");
+        assert_eq!(safe_redirect("/a\x01b"), "/");
+        assert_eq!(safe_redirect("/a\x7fb"), "/");
     }
 
     #[test]

@@ -131,7 +131,18 @@ impl AuthState {
 
     /// Apply a new local allowlist to the directory without a restart.
     pub fn replace_allowed_users(&self, users: &[String]) -> Result<(), DirectoryError> {
-        self.inner.directory.replace_allowed_users(users)
+        self.inner.directory.replace_allowed_users(users)?;
+        self.inner.basic_cache.clear();
+        Ok(())
+    }
+
+    /// Revoke every session and cached Basic credential for a user.
+    pub fn revoke_user(&self, username: &str) -> usize {
+        let normalized = username.trim().to_ascii_lowercase();
+        self.inner
+            .basic_cache
+            .retain(|_, entry| entry.user.username.to_ascii_lowercase() != normalized);
+        self.inner.sessions.revoke_user(&normalized)
     }
 }
 
@@ -453,12 +464,6 @@ async fn basic_auth(
     client: &ClientInfo,
     credentials: &str,
 ) -> Result<AuthUser, DirectoryError> {
-    let key = hash_header(credentials);
-    if let Some(cached) = state.inner.basic_cache.get(&key)
-        && cached.expires > Instant::now()
-    {
-        return Ok(cached.user.clone());
-    }
     let decoded = STANDARD
         .decode(credentials)
         .map_err(|_| DirectoryError::InvalidCredentials)?;
@@ -472,6 +477,16 @@ async fn basic_auth(
     }
     if state.inner.rate.check(&client.ip, username).is_err() {
         return Err(DirectoryError::InvalidCredentials);
+    }
+    let key = hash_header(credentials);
+    if state.inner.sessions.is_user_revoked(username) {
+        state.inner.basic_cache.remove(&key);
+        return Err(DirectoryError::InvalidCredentials);
+    }
+    if let Some(cached) = state.inner.basic_cache.get(&key)
+        && cached.expires > Instant::now()
+    {
+        return Ok(cached.user.clone());
     }
     let user = match state.inner.directory.authenticate(username, password).await {
         Ok(user) => user,
@@ -567,9 +582,8 @@ fn header_value(value: String) -> HeaderValue {
 
 fn redirect(location: &str) -> Response {
     let mut response = StatusCode::SEE_OTHER.into_response();
-    response
-        .headers_mut()
-        .insert(header::LOCATION, header_value(location.to_string()));
+    let value = HeaderValue::from_str(location).unwrap_or_else(|_| HeaderValue::from_static("/"));
+    response.headers_mut().insert(header::LOCATION, value);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -752,18 +766,16 @@ fn client_info(state: &AuthState, request: &Request) -> ClientInfo {
 }
 
 fn effective_scheme(state: &AuthState, request: &Request) -> String {
-    let Some(peer) = request
+    let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0)
-    else {
-        return "http".to_string();
-    };
-    if state
-        .inner
-        .trusted_proxies
-        .iter()
-        .any(|network| network.contains(&peer.ip()))
+        .map(|info| info.0);
+    if let Some(peer) = peer
+        && state
+            .inner
+            .trusted_proxies
+            .iter()
+            .any(|network| network.contains(&peer.ip()))
         && let Some(value) = request
             .headers()
             .get("x-forwarded-proto")
@@ -775,6 +787,13 @@ fn effective_scheme(state: &AuthState, request: &Request) -> String {
             })
     {
         return value.to_ascii_lowercase();
+    }
+    if request
+        .uri()
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+    {
+        return "https".to_string();
     }
     "http".to_string()
 }
@@ -877,6 +896,8 @@ fn hash_header(value: &str) -> String {
 
 fn apply_security_headers(state: &AuthState, response: &mut Response, path: &str, scheme: &str) {
     let status = response.status();
+    let is_auth_path =
+        path == state.inner.config.proxy.login_path || path == state.inner.config.proxy.logout_path;
     let headers = response.headers_mut();
     for (name, value) in [
         ("x-frame-options", "DENY"),
@@ -892,7 +913,7 @@ fn apply_security_headers(state: &AuthState, response: &mut Response, path: &str
             .entry(HeaderName::from_static(name))
             .or_insert(HeaderValue::from_static(value));
     }
-    if !path.starts_with("/_auth/") {
+    if !is_auth_path {
         headers.entry(header::CONTENT_SECURITY_POLICY).or_insert(
             HeaderValue::from_static(
                 "default-src 'self'; form-action 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self' data:",
@@ -912,7 +933,7 @@ fn apply_security_headers(state: &AuthState, response: &mut Response, path: &str
                 )));
         }
     }
-    if path.starts_with("/_auth/") || (status.is_client_error() || status.is_server_error()) {
+    if is_auth_path || (status.is_client_error() || status.is_server_error()) {
         headers
             .entry(header::CACHE_CONTROL)
             .or_insert(HeaderValue::from_static("no-store"));
@@ -1437,5 +1458,67 @@ mod tests {
             host_parts("files.example:8443"),
             Some(("files.example".to_string(), Some(8443)))
         );
+    }
+
+    #[tokio::test]
+    async fn basic_auth_cache_respects_revocation_lockout_and_allowlist_changes() {
+        let state = test_state(
+            "secure_cookies: false\nrate_limit_max_failures: 1\nrate_limit_lockout_seconds: 60",
+            &[("alice", "secret")],
+        );
+        let client = ClientInfo {
+            ip: "127.0.0.1".to_string(),
+            direct_ip: "127.0.0.1".to_string(),
+            user_agent: "ua".to_string(),
+        };
+        let credentials = STANDARD.encode("alice:secret");
+        assert!(basic_auth(&state, &client, &credentials).await.is_ok());
+
+        // Revoking the user invalidates cached Basic auth immediately.
+        state.revoke_user("alice");
+        assert!(matches!(
+            basic_auth(&state, &client, &credentials).await,
+            Err(DirectoryError::InvalidCredentials)
+        ));
+        state.sessions().clear_user_revocation("alice");
+
+        // Re-cache, then clear via allowlist replacement.
+        assert!(basic_auth(&state, &client, &credentials).await.is_ok());
+        state.replace_allowed_users(&["alice".to_string()]).unwrap();
+        assert!(state.inner.basic_cache.is_empty());
+
+        // Re-cache, then lock out the IP via rate limiter.
+        assert!(basic_auth(&state, &client, &credentials).await.is_ok());
+        state.inner.rate.record_failure(&client.ip, "alice");
+        assert!(matches!(
+            basic_auth(&state, &client, &credentials).await,
+            Err(DirectoryError::InvalidCredentials)
+        ));
+    }
+
+    #[test]
+    fn direct_https_uri_and_custom_auth_paths_work_without_proxy() {
+        let state = test_state(
+            "secure_cookies: false\nlogin_path: /signin\nlogout_path: /signout",
+            &[],
+        );
+        let request = Request::builder()
+            .uri("https://files.example/private")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(effective_scheme(&state, &request), "https");
+
+        let mut response = StatusCode::OK.into_response();
+        apply_security_headers(&state, &mut response, "/signin", "https");
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_none()
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+
+        let non_ascii = redirect("/café");
+        assert_eq!(non_ascii.headers()[header::LOCATION], "/");
     }
 }

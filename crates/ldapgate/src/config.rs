@@ -406,14 +406,26 @@ impl ProxyConfig {
                 "rate-limit failure count, window, and lockout must be at least 1".to_string(),
             ));
         }
-        if self.login_path.is_empty() || !self.login_path.starts_with('/') {
+        if self.login_path.is_empty()
+            || !self.login_path.starts_with('/')
+            || self
+                .login_path
+                .chars()
+                .any(|character| !character.is_ascii() || character.is_ascii_control())
+        {
             return Err(ConfigError::Invalid(
-                "proxy.login_path must start with /".to_string(),
+                "proxy.login_path must be visible ASCII starting with /".to_string(),
             ));
         }
-        if self.logout_path.is_empty() || !self.logout_path.starts_with('/') {
+        if self.logout_path.is_empty()
+            || !self.logout_path.starts_with('/')
+            || self
+                .logout_path
+                .chars()
+                .any(|character| !character.is_ascii() || character.is_ascii_control())
+        {
             return Err(ConfigError::Invalid(
-                "proxy.logout_path must start with /".to_string(),
+                "proxy.logout_path must be visible ASCII starting with /".to_string(),
             ));
         }
         if self.login_path == self.logout_path {
@@ -430,6 +442,7 @@ impl ProxyConfig {
             ));
         }
         if self.session_cookie_name.trim().is_empty()
+            || self.base_cookie_name().is_empty()
             || !self.session_cookie_name.chars().all(|character| {
                 character.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(character)
             })
@@ -972,6 +985,15 @@ proxy:
         let body = yaml("logout_path: \"\"", "");
         assert!(Config::from_yaml(&body).is_err());
         let body = yaml("session_cookie_name: \"\"", "");
+        assert!(Config::from_yaml(&body).is_err());
+        let body = yaml("", "").replace(
+            "secure_cookies: false",
+            "secure_cookies: true\n  session_cookie_name: __Host-",
+        );
+        assert!(Config::from_yaml(&body).is_err());
+        let body = yaml("login_path: \"/café\"", "");
+        assert!(Config::from_yaml(&body).is_err());
+        let body = yaml("logout_path: \"/out\\n\"", "");
         assert!(Config::from_yaml(&body).is_err());
         let body = yaml("static_paths: [\"/_auth/logout\"]", "");
         assert!(Config::from_yaml(&body).is_err());

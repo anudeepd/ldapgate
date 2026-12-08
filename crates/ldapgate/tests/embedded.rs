@@ -646,7 +646,7 @@ async fn logout_requires_a_safe_origin() {
 }
 
 #[tokio::test]
-async fn unmailable_directories_return_service_errors() {
+async fn unavailable_directories_return_service_errors() {
     let directory = Arc::new(StaticDirectory::new().unavailable());
     let app = app_with_directory("", directory).await;
     let response = login(&app, "alice", "secret").await;
@@ -680,6 +680,24 @@ impl Directory for BrokenDirectory {
 }
 
 #[tokio::test]
+async fn non_ascii_redirect_query_does_not_panic() {
+    let app = app("").await;
+    let response = login(&app, "alice", "secret").await;
+    let cookie = cookie_from(response.headers());
+    let response = app
+        .oneshot(with_peer(
+            request("GET", "/_auth/login?redirect=/caf%C3%A9")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/");
+}
+
+#[tokio::test]
 async fn configuration_errors_return_a_server_error() {
     let app = app_with_directory("", Arc::new(BrokenDirectory)).await;
     let response = login(&app, "alice", "secret").await;
@@ -708,7 +726,7 @@ async fn a_custom_login_renderer_replaces_the_page() {
 
 #[tokio::test]
 async fn login_get_redirects_with_a_valid_session_and_refreshes_it() {
-    let app = app("session_ttl: 5\n  idle_timeout: 0").await;
+    let app = app("session_ttl: 5\n  idle_timeout: 4").await;
     let response = login(&app, "alice", "secret").await;
     let cookie = cookie_from(response.headers());
     let response = app

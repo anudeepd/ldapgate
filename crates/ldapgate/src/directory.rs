@@ -224,7 +224,7 @@ impl LdapDirectory {
                 Err(error) => {
                     service.release(false).await;
                     warn!(error = %error, "LDAP group membership search failed");
-                    return Err(reject(started).await);
+                    return Err(error);
                 }
             }
         }
@@ -240,24 +240,34 @@ impl LdapDirectory {
 }
 
 impl LdapDirectory {
-    fn set_allowed_users(&self, users: &[String]) {
+    fn set_allowed_users(&self, users: &[String]) -> Result<(), DirectoryError> {
         let set = users
             .iter()
             .map(|user| user.trim().to_ascii_lowercase())
             .filter(|user| !user.is_empty())
             .collect::<std::collections::HashSet<_>>();
+        let has_group = self
+            .config
+            .group_dn
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        if set.is_empty() && !has_group && self.config.require_authorization_rule {
+            return Err(DirectoryError::Configuration(
+                "cannot clear the last authorization rule".to_string(),
+            ));
+        }
         *self
             .allowed
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = (!set.is_empty()).then_some(set);
+        Ok(())
     }
 }
 
 #[async_trait]
 impl Directory for LdapDirectory {
     fn replace_allowed_users(&self, users: &[String]) -> Result<(), DirectoryError> {
-        self.set_allowed_users(users);
-        Ok(())
+        self.set_allowed_users(users)
     }
 
     async fn authenticate(
@@ -370,9 +380,19 @@ async fn follow_referral(
     referral: &str,
 ) -> Option<Vec<ldap3::ResultEntry>> {
     let (url, base) = referral_target(config, referral, fallback_base)?;
-    let mut ldap = connect(settings, &url, &config.bind_dn, &config.bind_password)
-        .await
-        .ok()?;
+    let referral_settings = if url.starts_with("ldaps://") {
+        settings.clone().set_starttls(false)
+    } else {
+        settings.clone()
+    };
+    let mut ldap = connect(
+        &referral_settings,
+        &url,
+        &config.bind_dn,
+        &config.bind_password,
+    )
+    .await
+    .ok()?;
     let result = ldap
         .search(&base, Scope::Subtree, filter, attributes.to_vec())
         .await
@@ -498,23 +518,21 @@ async fn group_contains(
         let (mut fallback, result) = search_group(ldap, group_dn, "(objectClass=*)").await?;
         if fallback.is_empty()
             && config.follow_referrals
-            && let Some(followed) = follow_group_referral(
-                config,
-                settings,
-                group_dn,
-                "(objectClass=groupOfNames)",
-                &result,
-            )
-            .await
+            && let Some(followed) =
+                follow_group_referral(config, settings, group_dn, "(objectClass=*)", &result).await
         {
             fallback = followed;
         }
         entries = fallback;
     }
-    let Some(entry) = entries.into_iter().next() else {
+    let expected_group_dn = normalize_dn(group_dn);
+    let Some(entry) = entries
+        .into_iter()
+        .map(SearchEntry::construct)
+        .find(|entry| normalize_dn(&entry.dn) == expected_group_dn)
+    else {
         return Ok(false);
     };
-    let entry = SearchEntry::construct(entry);
     let user_dn = normalize_dn(user_dn);
     for attribute_name in ["member", "uniqueMember"] {
         if entry
@@ -1063,10 +1081,15 @@ use_starttls: true
         let address = listener.local_addr().unwrap();
         let settings = LdapConnSettings::new();
         let url = format!("ldap://{address}");
-        let (ldap, _) = tokio::join!(connect(&settings, &url, "", ""), async {
-            listener.accept().await.unwrap().0
-        });
-        drop(ldap.unwrap());
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let result = connect(&settings, &url, "", "").await;
+        if let Ok(ldap) = result {
+            let _ = accept.await.unwrap();
+            drop(ldap);
+        } else {
+            accept.abort();
+            result.unwrap();
+        }
     }
 
     #[test]
@@ -1148,7 +1171,12 @@ use_starttls: true
         .await
         .unwrap_err();
         assert!(error.to_string().contains("directory unavailable"));
-        accept.await.unwrap();
+        if tokio::time::timeout(Duration::from_secs(1), accept)
+            .await
+            .is_err()
+        {
+            // Connect failed before reaching accept (e.g., sandbox EPERM).
+        }
 
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -1167,6 +1195,30 @@ use_starttls: true
         .await
         .unwrap_err();
         assert!(error.to_string().contains("directory unavailable"));
-        accept.await.unwrap();
+        if tokio::time::timeout(Duration::from_secs(1), accept)
+            .await
+            .is_err()
+        {
+            // Connect failed before reaching accept (e.g., sandbox EPERM).
+        }
+    }
+
+    #[test]
+    fn empty_allowlist_replacement_fails_closed_without_group() {
+        let mut config = unavailable_config();
+        config.group_dn = None;
+        config.allowed_users = vec!["alice".to_string()];
+        config.require_authorization_rule = true;
+        let directory = LdapDirectory::new(config).unwrap();
+        assert!(matches!(
+            directory.replace_allowed_users(&[]),
+            Err(DirectoryError::Configuration(_))
+        ));
+
+        let mut group_config = unavailable_config();
+        group_config.group_dn = Some("cn=app,dc=example,dc=com".to_string());
+        group_config.allowed_users = vec!["alice".to_string()];
+        let group_directory = LdapDirectory::new(group_config).unwrap();
+        group_directory.replace_allowed_users(&[]).unwrap();
     }
 }

@@ -841,7 +841,7 @@ async fn an_ambiguous_search_warns_and_rejects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failing_group_search_rejects_the_login() {
+async fn a_failing_group_search_reports_unavailable() {
     let server = ScriptedLdap::start(vec![
         Reply::Entries(vec![alice_entry()]),
         Reply::Error(0x52),
@@ -852,7 +852,7 @@ async fn a_failing_group_search_rejects_the_login() {
     let directory = LdapDirectory::new(config).unwrap();
     assert!(matches!(
         directory.authenticate("alice", "alice-secret").await,
-        Err(DirectoryError::InvalidCredentials)
+        Err(DirectoryError::Unavailable(_))
     ));
 }
 
@@ -975,14 +975,14 @@ async fn a_failing_fallback_referral_still_rejects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_group_search_rejects_the_login() {
+async fn a_dropped_group_search_reports_unavailable() {
     let server = ScriptedLdap::start(vec![Reply::Entries(vec![alice_entry()]), Reply::Drop]).await;
     let mut config = scripted_config(&server.url);
     config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
     let directory = LdapDirectory::new(config).unwrap();
     assert!(matches!(
         directory.authenticate("alice", "alice-secret").await,
-        Err(DirectoryError::InvalidCredentials)
+        Err(DirectoryError::Unavailable(_))
     ));
 }
 
@@ -1025,7 +1025,7 @@ async fn a_referral_search_with_an_error_is_ignored() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_fallback_group_search_rejects() {
+async fn a_dropped_fallback_group_search_reports_unavailable() {
     let server = ScriptedLdap::start(vec![
         Reply::Entries(vec![alice_entry()]),
         Reply::Empty,
@@ -1037,6 +1037,31 @@ async fn a_dropped_fallback_group_search_rejects() {
     let directory = LdapDirectory::new(config).unwrap();
     assert!(matches!(
         directory.authenticate("alice", "alice-secret").await,
-        Err(DirectoryError::InvalidCredentials)
+        Err(DirectoryError::Unavailable(_))
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fallback_group_referral_supplies_membership() {
+    let target = ScriptedLdap::start(vec![Reply::Entries(vec![ScriptedEntry::new(
+        "cn=app-users,dc=example,dc=com",
+        &[("member", &["uid=alice,ou=users,dc=example,dc=com"])],
+    )])])
+    .await;
+    let server = ScriptedLdap::start(vec![
+        Reply::Entries(vec![alice_entry()]),
+        Reply::Empty,
+        Reply::Referral(format!("{}/cn=app-users,dc=example,dc=com", target.url)),
+    ])
+    .await;
+    let mut config = scripted_config(&server.url);
+    config.group_dn = Some("cn=app-users,dc=example,dc=com".to_string());
+    config.follow_referrals = true;
+    config.referral_allowed_hosts = vec!["127.0.0.1".to_string()];
+    let directory = LdapDirectory::new(config).unwrap();
+    let user = directory
+        .authenticate("alice", "alice-secret")
+        .await
+        .unwrap();
+    assert_eq!(user.username, "alice");
 }
