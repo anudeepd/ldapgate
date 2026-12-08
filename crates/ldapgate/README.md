@@ -11,7 +11,7 @@ listener, and authentication runs as an outer Axum layer.
 Until the crate is published to crates.io, depend on a release tag:
 
 ```toml
-ldapgate = { git = "https://github.com/anudeepd/ldapgate", tag = "rust-v0.1.0" }
+ldapgate = { git = "https://github.com/anudeepd/ldapgate", tag = "rust-v0.1.1" }
 ```
 
 ```rust,no_run
