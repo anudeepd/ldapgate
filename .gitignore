@@ -1,35 +1,9 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-pip-wheel-metadata/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
-.venv
-.venv/
+/target
+/coverage
 
-# pytest
-.pytest_cache/
-.coverage
-coverage/
-htmlcov/
+# Local configuration and test state
+ldapgate.yaml
+memory/
 
 # IDE
 .vscode/
@@ -42,15 +16,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Local testing
-ldapgate.yaml
-memory/
-
-# Local tools / one-off scripts (not published)
-mount.py
-decrypt_nifi.py
-ldap_check.py
-docs/
-TODO.md
+# Local tooling
 .claude/
 .gstack/

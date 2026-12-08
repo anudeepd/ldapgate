@@ -1,17 +1,22 @@
-# Releasing ldapgate
+# Releasing LDAPGate
 
-1. Bump the version in `pyproject.toml`, `ldapgate/__init__.py`, and `uv.lock` in a pull request, and merge it.
-2. Run the **Release** workflow from `main` with `publish` enabled.
-3. The workflow runs the tests and lint, checks the lockfile, builds the wheel and source distribution, smoke-tests the wheel, publishes to PyPI through trusted publishing, then creates the `v<version>` tag and GitHub Release.
-4. To preview, run with `publish` off. The distributions are kept as the `ldapgate-dist` artifact. Nothing is tagged or published.
+1. Bump `version` in `crates/ldapgate/Cargo.toml`.
+2. Run the checks:
 
-## PyPI trusted publishing
+   ```bash
+   cargo fmt --all --check
+   cargo clippy --all-targets -- -D warnings
+   cargo test --all-targets
+   cargo doc --no-deps
+   cargo publish --dry-run -p ldapgate
+   ```
 
-The `pypi-publish` job uses OIDC. Configure the publisher on PyPI with:
+3. Commit the version bump and tag it, for example `rust-v0.1.0`.
+4. Publish to crates.io:
 
-- Owner: `anudeepd`
-- Repository: `ldapgate`
-- Workflow name: `release.yml`
-- Environment: `pypi`
+   ```bash
+   cargo publish -p ldapgate
+   ```
 
-Create the `pypi` environment in the GitHub repository settings if it does not exist. No PyPI API token is stored in GitHub Actions.
+   Use a crates.io API token in `CARGO_REGISTRY_TOKEN` or run `cargo login`
+   first. The package metadata points at this repository and docs.rs.

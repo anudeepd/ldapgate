@@ -81,14 +81,8 @@ ldap:
   # pool_size: 2
 
 proxy:
-  listen_host: 0.0.0.0
-  listen_port: 9000
-
-  # Backend service URL. Plain HTTP is allowed only for localhost/127.0.0.1/[::1].
-  backend_url: http://localhost:8080
-
   # Generate your own:
-  #   python -c "import secrets; print(secrets.token_urlsafe(32))"
+  #   openssl rand -base64 32
   # This sample is intentionally random-looking so the example can pass
   # LDAPGate's weak-secret validation after copy/edit.
   secret_key: 5vS5aN3xW2cY7mQ8rL9tP4zK6bH1dF0gJ2nR7uA9sC3eM8pQ
@@ -119,8 +113,6 @@ proxy:
   #   - app.example.com
 
   cookie_samesite: lax
-  max_body_size: 10485760
-  max_response_size: 10485760
   rate_limit_max_failures: 5
   rate_limit_window_seconds: 300
   rate_limit_lockout_seconds: 60
@@ -132,7 +124,7 @@ proxy:
   # revocation_path: /var/lib/ldapgate/revoked.json
   # max_sessions_per_user: 5
 
-  # Middleware mode protects all mounted application routes by default. Only add
+  # The middleware protects all mounted application routes by default. Only add
   # static_paths for assets you intentionally want to expose before login.
   # static_paths:
   #   - /public/

@@ -1,0 +1,139 @@
+//! Login page rendering and redirect safety.
+
+pub fn login_page(
+    app_name: &str,
+    action: &str,
+    csrf: &str,
+    redirect: &str,
+    error: Option<&str>,
+    nonce: &str,
+) -> String {
+    let error = error
+        .map(|message| format!(r#"<p class="error" role="alert">{}</p>"#, escape(message)))
+        .unwrap_or_default();
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{app} — Sign in</title>
+<style nonce="{nonce}">
+:root{{color-scheme:dark}}
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#080b12;color:#e5e9f0;font:14px/1.5 ui-sans-serif,system-ui,sans-serif}}
+main{{width:min(100% - 32px,360px);padding:28px;border:1px solid #263247;border-radius:12px;background:#0e1420;box-shadow:0 24px 70px rgba(0,0,0,.45)}}
+h1{{margin:0 0 4px;font-size:18px}}
+p.lead{{margin:0 0 20px;color:#8d99ad;font-size:12px}}
+label{{display:block;margin:12px 0 6px;color:#aab4c5;font-size:12px}}
+input{{width:100%;height:38px;padding:0 10px;border:1px solid #33415a;border-radius:6px;background:#080d16;color:#f4f6fa}}
+button{{width:100%;height:38px;margin-top:18px;border:1px solid #5b4bc4;border-radius:6px;background:#6d56e8;color:#fff;font-weight:600;cursor:pointer}}
+button:hover{{background:#7c65f2}}
+.error{{margin:0 0 12px;padding:8px 10px;border:1px solid #743943;border-radius:6px;background:#29171d;color:#ffc1c7;font-size:12px}}
+</style>
+</head>
+<body>
+<main>
+<h1>{app}</h1>
+<p class="lead">Sign in with your directory account.</p>
+{error}
+<form method="post" action="{action}">
+<input type="hidden" name="csrf_token" value="{csrf}"/>
+<input type="hidden" name="redirect" value="{redirect}"/>
+<label for="username">Username</label>
+<input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus required/>
+<label for="password">Password</label>
+<input id="password" name="password" type="password" autocomplete="current-password" required/>
+<button type="submit">Sign in</button>
+</form>
+</main>
+</body>
+</html>"#,
+        app = escape(app_name),
+        action = escape(action),
+        csrf = escape(csrf),
+        redirect = escape(redirect),
+        error = error,
+        nonce = escape(nonce),
+    )
+}
+
+pub fn safe_redirect(raw: &str) -> String {
+    if raw
+        .chars()
+        .any(|character| matches!(character, '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\0'))
+    {
+        return "/".to_string();
+    }
+    let raw = raw.trim();
+    let lowered = raw.to_ascii_lowercase();
+    if raw.starts_with('/')
+        && !raw.starts_with("//")
+        && !raw.starts_with("/\\")
+        && !raw.contains('\\')
+        && !raw.contains("/..")
+        && !lowered.contains("/%2e")
+        && !lowered.contains(".%2e")
+        && !lowered.contains("%2f")
+        && !lowered.contains("%5c")
+    {
+        raw.to_string()
+    } else {
+        "/".to_string()
+    }
+}
+
+pub fn escape(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\'' => output.push_str("&#39;"),
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirects_stay_on_site() {
+        assert_eq!(safe_redirect("/files/a"), "/files/a");
+        assert_eq!(safe_redirect("https://evil.example"), "/");
+        assert_eq!(safe_redirect("//evil.example/x"), "/");
+        assert_eq!(safe_redirect("/a\\b"), "/");
+        assert_eq!(safe_redirect("/a\r\nLocation: x"), "/");
+        assert_eq!(safe_redirect("/a\tb"), "/");
+        assert_eq!(safe_redirect("/%2f%2fevil"), "/");
+        assert_eq!(safe_redirect("/a/%2e%2e/b"), "/");
+        assert_eq!(safe_redirect("/..%2fevil"), "/");
+        assert_eq!(safe_redirect("/\\evil"), "/");
+        assert_eq!(safe_redirect("/a\\%2e%2e/b"), "/");
+        assert_eq!(safe_redirect("/a.%2e/b"), "/");
+        assert_eq!(safe_redirect("/a%5cb"), "/");
+    }
+
+    #[test]
+    fn login_page_escapes_every_input() {
+        let page = login_page(
+            "<app>",
+            "/_auth/login",
+            "csrf",
+            "/x?a=1&b=2",
+            Some("<bad>\"'"),
+            "nonce",
+        );
+        assert!(page.contains("&lt;app&gt;"));
+        assert!(page.contains("&lt;bad&gt;"));
+        assert!(page.contains("a=1&amp;b=2"));
+        assert!(page.contains(r#"<style nonce="nonce">"#));
+        assert!(page.contains(r#"name="csrf_token""#));
+        assert!(!page.contains("<bad>"));
+    }
+}

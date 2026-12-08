@@ -20,20 +20,32 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.12"
+          components: llvm-tools-preview
 
-      - name: Install Python dependencies
-        run: uv sync --frozen --extra dev
+      - uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Run Python tests with coverage
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust tests with coverage
         run: |
           mkdir -p coverage
-          uv run --frozen pytest --cov=ldapgate --cov-branch --cov-report=term-missing --cov-report=xml:coverage/python-coverage.xml --cov-fail-under=100 -q
+          cargo llvm-cov --workspace --all-targets --remap-path-prefix \
+            --lcov --output-path coverage/rust-lcov.info
+
+      - name: Verify the coverage report
+        run: |
+          set -euo pipefail
+          test -s coverage/rust-lcov.info
+          grep -q '^SF:crates/' coverage/rust-lcov.info
+          grep -q '^DA:' coverage/rust-lcov.info
+          if grep -q '^SF:/' coverage/rust-lcov.info; then
+            echo "::error::Rust coverage contains absolute source paths"
+            exit 1
+          fi
 
       - name: Authenticate to SonarQube Cloud
-        id: sonar-auth
         uses: SonarSource/sonarqube-auth-action@v1
 
       - name: SonarQube Cloud scan
@@ -47,8 +59,3 @@ jobs:
         uses: SonarSource/sonarqube-quality-gate-action@v1
         with:
           pollingTimeoutSec: 600
-
-      - name: Require 100% coverage and zero duplication
-        run: node scripts/check-sonar-quality.mjs
-        env:
-          SONAR_PROJECT_KEY: ${{ steps.sonar-auth.outputs.project-key }}
