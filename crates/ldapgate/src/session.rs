@@ -76,6 +76,7 @@ enum SameSite {
 #[derive(Clone)]
 pub struct SessionManager {
     session_key: Arc<[u8]>,
+    legacy_session_key: Arc<[u8]>,
     csrf_key: Arc<[u8]>,
     pub ttl: u64,
     pub idle: u64,
@@ -108,6 +109,7 @@ impl SessionManager {
         };
         Ok(Self {
             session_key: derive_domain_key(proxy.secret_key.as_bytes(), b"ldapgate-session"),
+            legacy_session_key: Arc::from(format!(":{}", proxy.secret_key).into_bytes()),
             csrf_key: derive_domain_key(proxy.secret_key.as_bytes(), b"ldapgate-csrf"),
             ttl: proxy.session_ttl,
             idle: proxy.idle_timeout,
@@ -147,8 +149,14 @@ impl SessionManager {
     }
 
     pub fn verify(&self, token: &str, client_binding: &str) -> Result<Claims, SessionError> {
-        let claims = self.open(token)?;
         let now = now();
+        let (claims, is_legacy) = match self.open(token) {
+            Ok(claims) => (claims, false),
+            Err(error) => match self.open_legacy_python(token) {
+                Ok(claims) => (claims, true),
+                Err(_) => return Err(error),
+            },
+        };
         if now >= claims.exp {
             return Err(SessionError::Expired);
         }
@@ -158,11 +166,24 @@ impl SessionManager {
         if self.idle > 0 && now.saturating_sub(claims.seen) >= self.idle {
             return Err(SessionError::Idle);
         }
-        if claims.bind != self.binding(client_binding) {
+        let expected_bind = if is_legacy {
+            legacy_binding(self.bind_client, client_binding)
+        } else {
+            self.binding(client_binding)
+        };
+        if claims.bind != expected_bind {
             return Err(SessionError::WrongClient);
         }
-        if self.revocation.contains(&claims.sid, now) {
+        if self.revocation.contains(&claims.sid, now)
+            || (is_legacy && self.revocation.contains(token, now))
+        {
             return Err(SessionError::Revoked);
+        }
+        if is_legacy {
+            return Ok(Claims {
+                bind: self.binding(client_binding),
+                ..claims
+            });
         }
         Ok(claims)
     }
@@ -191,6 +212,9 @@ impl SessionManager {
         if let Ok(claims) = self.open(token) {
             self.revocation
                 .revoke(&claims.sid, now().saturating_add(self.ttl));
+        } else if self.open_legacy_python(token).is_ok() {
+            self.revocation
+                .revoke(token, now().saturating_add(self.ttl));
         }
     }
 
@@ -355,6 +379,37 @@ impl SessionManager {
         Ok(claims)
     }
 
+    fn open_legacy_python(&self, token: &str) -> Result<Claims, SessionError> {
+        if token.len() > MAX_TOKEN_LEN {
+            return Err(SessionError::Malformed);
+        }
+        let (payload, sig_hex) = token.rsplit_once('.').ok_or(SessionError::Malformed)?;
+        let signature = hex::decode(sig_hex).map_err(|_| SessionError::Malformed)?;
+        verify_with_key(&self.legacy_session_key, payload, &signature)?;
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|_| SessionError::Malformed)?;
+        let envelope: LegacyEnvelope =
+            serde_json::from_slice(&payload_bytes).map_err(|_| SessionError::Malformed)?;
+        if envelope.d.u.is_empty()
+            || envelope.d.u.chars().count() > MAX_USERNAME_CHARS
+            || !envelope.t.is_finite()
+            || envelope.t < 0.0
+        {
+            return Err(SessionError::Malformed);
+        }
+        let iat = envelope.t.floor() as u64;
+        Ok(Claims {
+            v: 1,
+            sub: envelope.d.u,
+            sid: legacy_sid(token),
+            iat,
+            exp: iat.saturating_add(self.ttl),
+            seen: iat,
+            bind: envelope.d.c,
+        })
+    }
+
     fn sign(&self, claims: &Claims) -> String {
         let payload = serde_json::to_vec(claims).expect("claims json");
         let encoded = URL_SAFE_NO_PAD.encode(payload);
@@ -450,6 +505,35 @@ fn derive_domain_key(secret: &[u8], domain: &[u8]) -> Arc<[u8]> {
     let mut mac = HmacSha256::new_from_slice(secret).expect("hmac key");
     mac.update(domain);
     Arc::from(mac.finalize().into_bytes().as_slice())
+}
+
+#[derive(Deserialize)]
+struct LegacyEnvelope {
+    d: LegacySessionData,
+    t: f64,
+}
+
+#[derive(Deserialize)]
+struct LegacySessionData {
+    u: String,
+    #[serde(default)]
+    c: String,
+}
+
+fn legacy_sid(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    format!("legacy:{}", hex::encode(&digest[..16]))
+}
+
+fn legacy_binding(bind_client: bool, client_binding: &str) -> String {
+    if !bind_client {
+        return String::new();
+    }
+    let (ip, user_agent) = client_binding
+        .split_once('\n')
+        .unwrap_or((client_binding, ""));
+    let payload = format!("{ip}:{user_agent}");
+    hex::encode(&Sha256::digest(payload.as_bytes())[..16])
 }
 
 fn sign_with_key(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -934,5 +1018,73 @@ secure_cookies: false
             manager.consume_csrf(&nonce_only, ""),
             Err(SessionError::BadCsrf)
         ));
+    }
+
+    fn sign_legacy_python(secret: &str, payload: serde_json::Value) -> String {
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+        let key = format!(":{secret}");
+        let sig = hex::encode(sign_with_key(key.as_bytes(), encoded.as_bytes()));
+        format!("{encoded}.{sig}")
+    }
+
+    #[test]
+    fn legacy_python_cookies_verify_bind_and_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let rev_path = dir.path().join("revoked.json");
+        let mut config = proxy();
+        config.revocation_path = Some(rev_path.clone());
+        let manager = SessionManager::new(&config).unwrap();
+        let secret = &config.secret_key;
+        let now_ts = now() as f64;
+        let client = client_binding("1.2.3.4", "ua");
+        let py_bind = legacy_binding(true, &client);
+
+        let token = sign_legacy_python(
+            secret,
+            serde_json::json!({"d": {"u": "alice", "c": py_bind, "n": "nonce"}, "t": now_ts}),
+        );
+        let claims = manager.verify(&token, &client).unwrap();
+        assert_eq!(claims.sub, "alice");
+        assert_eq!(claims.bind, manager.binding(&client));
+        assert!(matches!(
+            manager.verify(&token, &client_binding("9.9.9.9", "ua")),
+            Err(SessionError::WrongClient)
+        ));
+
+        // Revoking a legacy token persists the raw token string for Python too.
+        manager.revoke_token(&token);
+        assert!(matches!(
+            manager.verify(&token, &client),
+            Err(SessionError::Revoked)
+        ));
+
+        // Legacy tokens issued before bind_client=false work without client hash.
+        let mut unbound_cfg = proxy();
+        unbound_cfg.bind_client = false;
+        let unbound = SessionManager::new(&unbound_cfg).unwrap();
+        let unbound_token = sign_legacy_python(
+            &unbound_cfg.secret_key,
+            serde_json::json!({"d": {"u": "bob", "c": "", "n": "n"}, "t": now_ts}),
+        );
+        assert_eq!(unbound.verify(&unbound_token, "any").unwrap().sub, "bob");
+
+        // Malformed legacy payloads are rejected cleanly.
+        manager.revoke_token(&"a".repeat(MAX_TOKEN_LEN + 1));
+        for bad in [
+            serde_json::json!({"d": {"u": "", "c": ""}, "t": now_ts}),
+            serde_json::json!({"d": {"u": "a".repeat(MAX_USERNAME_CHARS + 1), "c": ""}, "t": now_ts}),
+            serde_json::json!({"d": {"u": "alice", "c": ""}, "t": -1.0}),
+            serde_json::json!({"wrong": true}),
+        ] {
+            let bad_token = sign_legacy_python(secret, bad);
+            assert!(manager.verify(&bad_token, &client).is_err());
+        }
+        let non_b64_key = format!(":{secret}");
+        let bad_b64_sig = hex::encode(sign_with_key(non_b64_key.as_bytes(), b"!!!"));
+        assert!(
+            manager
+                .verify(&format!("!!!.{bad_b64_sig}"), &client)
+                .is_err()
+        );
     }
 }

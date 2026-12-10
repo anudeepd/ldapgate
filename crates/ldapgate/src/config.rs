@@ -118,6 +118,14 @@ impl Config {
     }
 }
 
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LdapConfig {
@@ -131,7 +139,7 @@ pub struct LdapConfig {
     pub user_filter: String,
     #[serde(default)]
     pub group_dn: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub allowed_users: Vec<String>,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
@@ -153,7 +161,7 @@ pub struct LdapConfig {
     pub block_tls_verify_none: bool,
     #[serde(default)]
     pub follow_referrals: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub referral_allowed_hosts: Vec<String>,
     #[serde(default = "default_true")]
     pub block_unrestricted_referrals: bool,
@@ -331,15 +339,15 @@ pub struct ProxyConfig {
     pub rate_limit_window_seconds: u64,
     #[serde(default = "default_rate_lockout")]
     pub rate_limit_lockout_seconds: u64,
-    #[serde(default, alias = "public_paths")]
+    #[serde(default, alias = "public_paths", deserialize_with = "null_to_default")]
     pub static_paths: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub trusted_proxies: Vec<String>,
     #[serde(default)]
     pub revocation_path: Option<PathBuf>,
     #[serde(default)]
     pub rate_limit_state_path: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub trusted_hosts: Vec<String>,
     #[serde(default = "default_samesite")]
     pub cookie_samesite: String,
@@ -1009,5 +1017,17 @@ proxy:
         let config = Config::from_yaml(&body).unwrap();
         assert!(config.ldap.has_authorization_rule());
         assert!(!is_safe_host("http://files.example"));
+
+        let null_lists = yaml(
+            "static_paths: null\n  trusted_proxies: null\n  trusted_hosts: null",
+            "group_dn: cn=group\n  referral_allowed_hosts: null",
+        )
+        .replace("allowed_users: [alice]", "allowed_users: null");
+        let null_config = Config::from_yaml(&null_lists).unwrap();
+        assert!(null_config.ldap.allowed_users.is_empty());
+        assert!(null_config.ldap.referral_allowed_hosts.is_empty());
+        assert!(null_config.proxy.static_paths.is_empty());
+        assert!(null_config.proxy.trusted_proxies.is_empty());
+        assert!(null_config.proxy.trusted_hosts.is_empty());
     }
 }

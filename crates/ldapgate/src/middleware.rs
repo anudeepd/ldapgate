@@ -996,7 +996,7 @@ fn apply_security_headers(state: &AuthState, response: &mut Response, path: &str
         ("referrer-policy", "strict-origin-when-cross-origin"),
         (
             "permissions-policy",
-            "camera=(), microphone=(), geolocation=(), interest-cohort=()",
+            "camera=(), microphone=(), geolocation=()",
         ),
         ("pragma", "no-cache"),
     ] {
@@ -1608,6 +1608,10 @@ mod tests {
                 .is_none()
         );
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()["permissions-policy"],
+            "camera=(), microphone=(), geolocation=()"
+        );
 
         let non_ascii = redirect("/café");
         assert_eq!(non_ascii.headers()[header::LOCATION], "/");

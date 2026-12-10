@@ -36,7 +36,33 @@ pub struct RevocationStore {
     path: Option<Arc<PathBuf>>,
     entries: Arc<DashMap<String, u64>>,
     local_only: Arc<DashMap<String, u64>>,
-    cache: Arc<RwLock<CachedSnapshot<HashMap<String, u64>>>>,
+    cache: Arc<RwLock<CachedSnapshot<RevocationMap>>>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+struct RevocationMap(HashMap<String, u64>);
+
+impl<'de> serde::Deserialize<'de> for RevocationMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = HashMap::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut map = HashMap::with_capacity(raw.len());
+        for (key, value) in raw {
+            let ts = parse_timestamp(&value)
+                .ok_or_else(|| serde::de::Error::custom("invalid revocation timestamp"))?;
+            map.insert(key, ts);
+        }
+        Ok(Self(map))
+    }
+}
+
+fn parse_timestamp(value: &serde_json::Value) -> Option<u64> {
+    if let Some(int) = value.as_u64() {
+        return Some(int);
+    }
+    value
+        .as_f64()
+        .filter(|num| num.is_finite() && *num >= 0.0)
+        .map(|num| num.ceil() as u64)
 }
 
 impl RevocationStore {
@@ -57,9 +83,9 @@ impl RevocationStore {
         let now = now_unix();
         self.entries.insert(key.to_string(), expiry);
         if let Some(path) = &self.path {
-            let written = update_shared(path, |state: &mut HashMap<String, u64>| {
-                state.retain(|_, expiry| *expiry > now);
-                state.insert(key.to_string(), expiry);
+            let written = update_shared(path, |state: &mut RevocationMap| {
+                state.0.retain(|_, expiry| *expiry > now);
+                state.0.insert(key.to_string(), expiry);
             });
             if written {
                 self.local_only.remove(key);
@@ -78,8 +104,8 @@ impl RevocationStore {
         self.entries.remove(key);
         self.local_only.remove(key);
         if let Some(path) = &self.path {
-            let written = update_shared(path, |state: &mut HashMap<String, u64>| {
-                state.remove(key);
+            let written = update_shared(path, |state: &mut RevocationMap| {
+                state.0.remove(key);
             });
             if written {
                 invalidate_cache(&self.cache);
@@ -98,7 +124,7 @@ impl RevocationStore {
         if let Some(path) = &self.path
             && let Some(state) = read_cached_snapshot(path, &self.cache)
         {
-            return state.get(key).is_some_and(|expiry| *expiry > now);
+            return state.0.get(key).is_some_and(|expiry| *expiry > now);
         }
         self.entries.get(key).is_some_and(|expiry| *expiry > now)
     }
@@ -142,12 +168,109 @@ impl RateEntry {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct SharedRateState(HashMap<String, RateEntry>);
+
+#[derive(serde::Deserialize)]
+struct PythonRateSchema {
+    #[serde(default)]
+    failures: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    lockouts: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    user_failures: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    user_lockouts: HashMap<String, serde_json::Value>,
+}
+
+fn insert_rate_part(
+    failures: &mut HashMap<String, Vec<u64>>,
+    lockouts: &mut HashMap<String, u64>,
+    key: String,
+    entry: &RateEntry,
+) {
+    if !entry.failures.is_empty() {
+        failures.insert(key.clone(), entry.failures.clone());
+    }
+    if let Some(until) = entry.locked_until {
+        lockouts.insert(key, until);
+    }
+}
+
+impl serde::Serialize for SharedRateState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Out {
+            failures: HashMap<String, Vec<u64>>,
+            lockouts: HashMap<String, u64>,
+            user_failures: HashMap<String, Vec<u64>>,
+            user_lockouts: HashMap<String, u64>,
+        }
+        let mut out = Out {
+            failures: HashMap::new(),
+            lockouts: HashMap::new(),
+            user_failures: HashMap::new(),
+            user_lockouts: HashMap::new(),
+        };
+        for (key, entry) in &self.0 {
+            if let Some(ip) = key.strip_prefix("ip:") {
+                insert_rate_part(&mut out.failures, &mut out.lockouts, ip.to_string(), entry);
+            } else if let Some(user) = key.strip_prefix("user:") {
+                insert_rate_part(
+                    &mut out.user_failures,
+                    &mut out.user_lockouts,
+                    user.to_string(),
+                    entry,
+                );
+            }
+        }
+        out.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SharedRateState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let is_python = ["failures", "lockouts", "user_failures", "user_lockouts"]
+            .iter()
+            .any(|key| raw.contains_key(*key));
+        if is_python {
+            let py: PythonRateSchema = serde_json::from_value(serde_json::Value::Object(raw))
+                .map_err(serde::de::Error::custom)?;
+            let mut map: HashMap<String, RateEntry> = HashMap::new();
+            for (ip, list) in py.failures {
+                map.entry(format!("ip:{ip}")).or_default().failures =
+                    list.iter().filter_map(parse_timestamp).collect();
+            }
+            for (ip, ts) in py.lockouts {
+                if let Some(until) = parse_timestamp(&ts) {
+                    map.entry(format!("ip:{ip}")).or_default().locked_until = Some(until);
+                }
+            }
+            for (user, list) in py.user_failures {
+                map.entry(user_key(&user)).or_default().failures =
+                    list.iter().filter_map(parse_timestamp).collect();
+            }
+            for (user, ts) in py.user_lockouts {
+                if let Some(until) = parse_timestamp(&ts) {
+                    map.entry(user_key(&user)).or_default().locked_until = Some(until);
+                }
+            }
+            return Ok(Self(map));
+        }
+        let legacy: HashMap<String, RateEntry> =
+            serde_json::from_value(serde_json::Value::Object(raw))
+                .map_err(serde::de::Error::custom)?;
+        Ok(Self(legacy))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RateLimiter {
     path: Option<Arc<PathBuf>>,
     entries: Arc<DashMap<String, RateEntry>>,
     local_only: Arc<DashMap<String, RateEntry>>,
-    cache: Arc<RwLock<CachedSnapshot<HashMap<String, RateEntry>>>>,
+    cache: Arc<RwLock<CachedSnapshot<SharedRateState>>>,
     policy: RatePolicy,
 }
 
@@ -180,7 +303,7 @@ impl RateLimiter {
             && let Some(state) = read_cached_snapshot(path, &self.cache)
         {
             for key in &keys {
-                if let Some(wait) = state.get(key).and_then(|entry| entry.locked_for(now)) {
+                if let Some(wait) = state.0.get(key).and_then(|entry| entry.locked_for(now)) {
                     return Err(wait);
                 }
             }
@@ -206,10 +329,11 @@ impl RateLimiter {
         }
         if let Some(path) = &self.path {
             let policy = self.policy;
-            let written = update_shared(path, |state: &mut HashMap<String, RateEntry>| {
-                prune_rate_state(state, now, policy);
+            let written = update_shared(path, |state: &mut SharedRateState| {
+                prune_rate_state(&mut state.0, now, policy);
                 for key in &keys {
                     state
+                        .0
                         .entry(key.clone())
                         .or_default()
                         .record_failure(now, policy);
@@ -236,9 +360,9 @@ impl RateLimiter {
             self.local_only.remove(key);
         }
         if let Some(path) = &self.path {
-            let written = update_shared(path, |state: &mut HashMap<String, RateEntry>| {
+            let written = update_shared(path, |state: &mut SharedRateState| {
                 for key in &keys {
-                    state.remove(key);
+                    state.0.remove(key);
                 }
             });
             if written {
@@ -914,5 +1038,86 @@ mod tests {
         limiter.record_failure("10.0.0.2", "carol");
         FAIL_LOCK.with(|flag| flag.set(false));
         assert!(limiter.check("10.0.0.2", "carol").is_err());
+    }
+
+    #[test]
+    fn python_shared_revocation_and_rate_files_interoperate() {
+        let dir = tempfile::tempdir().unwrap();
+        let future = now_unix() + 120;
+
+        // Python revocation_path writes float timestamps; Rust preserves and reads them.
+        let rev_path = dir.path().join("revoked.json");
+        std::fs::write(
+            &rev_path,
+            format!("{{\"user:alice\": {future}.75, \"legacy-token\": {future}.25}}"),
+        )
+        .unwrap();
+        let store = RevocationStore::new(Some(rev_path.clone()));
+        assert!(store.contains_user("alice", now_unix()));
+        assert!(store.contains("legacy-token", now_unix()));
+        store.revoke_user("bob", future);
+        assert!(store.contains_user("alice", now_unix()));
+        assert!(store.contains_user("bob", now_unix()));
+
+        // Negative or invalid revocation timestamps are treated as corrupt (not panicking).
+        let bad_rev = dir.path().join("bad-revoked.json");
+        std::fs::write(&bad_rev, "{\"user:alice\": -1.0}").unwrap();
+        assert!(read_shared::<RevocationMap>(&bad_rev).is_none());
+
+        // Python rate_limit_state_path 4-field float format is loaded and emitted.
+        let rate_path = dir.path().join("rate.json");
+        std::fs::write(
+            &rate_path,
+            format!(
+                "{{\"failures\": {{\"1.2.3.4\": [{future}.2]}}, \"lockouts\": {{\"1.2.3.4\": {future}.8}}, \"user_failures\": {{\"alice\": [{future}.1]}}, \"user_lockouts\": {{\"alice\": {future}.9}}}}"
+            ),
+        )
+        .unwrap();
+        let policy = RatePolicy {
+            max_failures: 2,
+            window_seconds: 60,
+            lockout_seconds: 60,
+        };
+        let limiter = RateLimiter::new(Some(rate_path.clone()), policy);
+        assert!(limiter.check("1.2.3.4", "other").is_err());
+        assert!(limiter.check("9.9.9.9", "alice").is_err());
+        assert!(limiter.check("9.9.9.9", "other").is_ok());
+
+        // Rust writes Python 4-field schema while dropping non-ip/non-user keys.
+        let mut mixed = SharedRateState::default();
+        mixed.0.insert(
+            "ip:5.6.7.8".to_string(),
+            RateEntry {
+                failures: vec![future],
+                locked_until: None,
+            },
+        );
+        mixed.0.insert(
+            "user:carol".to_string(),
+            RateEntry {
+                failures: Vec::new(),
+                locked_until: Some(future),
+            },
+        );
+        mixed
+            .0
+            .insert("other:ignored".to_string(), RateEntry::default());
+        let encoded = serde_json::to_value(&mixed).unwrap();
+        assert!(encoded.get("failures").is_some());
+        assert!(encoded.get("user_lockouts").is_some());
+        let decoded: SharedRateState = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.0["ip:5.6.7.8"].failures, vec![future]);
+        assert_eq!(decoded.0["user:carol"].locked_until, Some(future));
+
+        // Non-numeric float values inside lockouts/failures are skipped cleanly.
+        let weird = serde_json::json!({
+            "failures": {"1.1.1.1": ["bad"]},
+            "lockouts": {"1.1.1.1": -5},
+            "user_failures": {"dave": ["bad"]},
+            "user_lockouts": {"dave": -5}
+        });
+        let weird_decoded: SharedRateState = serde_json::from_value(weird).unwrap();
+        assert!(weird_decoded.0["ip:1.1.1.1"].failures.is_empty());
+        assert!(weird_decoded.0["ip:1.1.1.1"].locked_until.is_none());
     }
 }
