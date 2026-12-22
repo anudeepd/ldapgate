@@ -408,7 +408,8 @@ async fn csrf_origin_and_logout_method_are_enforced() {
         .unwrap();
     let (status, _, html) = read_response(response).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("Invalid form submission"));
+    assert!(html.contains("Your sign-in page expired. Please try again."));
+    assert!(!html.contains("Invalid form submission"));
 
     let csrf = start_login(&app).await;
     let form = url::form_urlencoded::Serializer::new(String::new())
@@ -429,7 +430,8 @@ async fn csrf_origin_and_logout_method_are_enforced() {
         .unwrap();
     let (status, _, html) = read_response(response).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("Invalid form submission"));
+    assert!(html.contains("Your sign-in page expired. Please try again."));
+    assert!(!html.contains("Invalid form submission"));
 
     let response = app
         .oneshot(with_peer(

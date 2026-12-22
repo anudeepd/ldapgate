@@ -373,7 +373,7 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
                     state,
                     StatusCode::OK,
                     &redirect_to,
-                    Some("Invalid form submission"),
+                    Some("Your sign-in page expired. Please try again."),
                     &binding,
                 );
             }
@@ -717,6 +717,7 @@ fn query_error(query: Option<&str>) -> Option<&'static str> {
                 "invalid" => Some("Invalid username or password."),
                 "required" => Some("Username and password required."),
                 "locked" => Some("Too many failed attempts. Please try again later."),
+                "expired" => Some("Your sign-in page expired. Please try again."),
                 _ => None,
             };
         }
@@ -1102,6 +1103,10 @@ mod tests {
         assert_eq!(
             query_error(Some("error=locked")),
             Some("Too many failed attempts. Please try again later.")
+        );
+        assert_eq!(
+            query_error(Some("error=expired")),
+            Some("Your sign-in page expired. Please try again.")
         );
         assert_eq!(query_error(Some("error=unknown")), None);
         assert_eq!(query_error(Some("other=1")), None);
