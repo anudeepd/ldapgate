@@ -19,6 +19,7 @@ const LOGIN_SCRIPT: &str = r#"<script nonce="__NONCE__">
         credentials: 'same-origin',
         headers: { Accept: 'text/html' },
         cache: 'no-store',
+        redirect: 'error',
         signal: controller.signal,
       });
       if (!response.ok) return;
@@ -46,13 +47,18 @@ const LOGIN_SCRIPT: &str = r#"<script nonce="__NONCE__">
     btn.classList.add('loading');
     loginSubmitting = true;
     const submitForm = function () {
-      requestAnimationFrame(function () {
-        requestAnimationFrame(function () {
-          HTMLFormElement.prototype.submit.call(loginForm);
-        });
-      });
+      HTMLFormElement.prototype.submit.call(loginForm);
     };
     refreshCsrfToken().then(submitForm, submitForm);
+  });
+
+  window.addEventListener('pageshow', function (event) {
+    if (!event.persisted) return;
+    label.textContent = 'Sign in';
+    btn.disabled = false;
+    btn.classList.remove('loading');
+    loginForm.removeAttribute('aria-busy');
+    loginSubmitting = false;
   });
 })();
 </script>"#;
@@ -212,6 +218,9 @@ mod tests {
         assert!(page.contains("const csrfRefreshTimeoutMs = 5000;"));
         assert!(page.contains("refreshCsrfToken()"));
         assert!(page.contains("event.preventDefault();"));
+        assert!(page.contains("redirect: 'error'"));
+        assert!(page.contains("pageshow"));
+        assert!(!page.contains("requestAnimationFrame"));
         assert!(!page.contains("history.replaceState"));
     }
 

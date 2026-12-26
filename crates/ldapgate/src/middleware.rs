@@ -307,7 +307,11 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
     let binding = client_binding(&client.ip, &client.user_agent);
     match *request.method() {
         Method::GET | Method::HEAD => {
-            if let Some(token) = parse_cookie(request.headers(), state.inner.sessions.cookie_name())
+            let target = redirect_target(request.uri().query(), "/");
+            let error = query_error(request.uri().query());
+            if error.is_none()
+                && let Some(token) =
+                    parse_cookie(request.headers(), state.inner.sessions.cookie_name())
             {
                 let sessions = state.inner.sessions.clone();
                 let token_owned = token.to_string();
@@ -317,12 +321,9 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
                 })
                 .await;
                 if valid {
-                    let target = redirect_target(request.uri().query(), "/");
                     return redirect(&target);
                 }
             }
-            let target = redirect_target(request.uri().query(), "/");
-            let error = query_error(request.uri().query());
             login_response(state, &target, error, &binding)
         }
         Method::POST => {

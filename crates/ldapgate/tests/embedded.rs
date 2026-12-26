@@ -1062,6 +1062,39 @@ async fn a_control_character_username_does_not_inject_a_header() {
 }
 
 #[tokio::test]
+async fn login_error_query_stays_visible_with_a_valid_session_cookie() {
+    let app = app("").await;
+    let response = login(&app, "alice", "secret").await;
+    let cookie = cookie_from(response.headers());
+    let response = app
+        .clone()
+        .oneshot(with_peer(
+            request("GET", "/_auth/login?error=invalid&redirect=%2Ffiles")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let (status, headers, html) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::LOCATION).is_none());
+    assert!(html.contains("Invalid username or password."));
+    assert!(html.contains(r#"name="redirect" value="/files""#));
+
+    let response = app
+        .oneshot(with_peer(
+            request("GET", "/")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn an_invalid_session_cookie_does_not_redirect_the_login_page() {
     let app = app("").await;
     let response = app
