@@ -307,7 +307,13 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
     let binding = client_binding(&client.ip, &client.user_agent);
     match *request.method() {
         Method::GET | Method::HEAD => {
-            if let Some(token) = parse_cookie(request.headers(), state.inner.sessions.cookie_name())
+            let target = redirect_target(request.uri().query(), "/");
+            let refresh = login_refresh_requested(request.uri().query());
+            let error = query_error(request.uri().query());
+            if !refresh
+                && error.is_none()
+                && let Some(token) =
+                    parse_cookie(request.headers(), state.inner.sessions.cookie_name())
             {
                 let sessions = state.inner.sessions.clone();
                 let token_owned = token.to_string();
@@ -317,13 +323,10 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
                 })
                 .await;
                 if valid {
-                    let target = redirect_target(request.uri().query(), "/");
                     return redirect(&target);
                 }
             }
-            let target = redirect_target(request.uri().query(), "/");
-            let error = query_error(request.uri().query());
-            login_response(state, StatusCode::OK, &target, error, &binding)
+            login_response(state, &target, error, &binding)
         }
         Method::POST => {
             if !same_origin(&state.inner.config.proxy, request.headers()) {
@@ -369,13 +372,7 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
             let redirect_to =
                 safe_redirect(form.get("redirect").map(String::as_str).unwrap_or("/"));
             if state.inner.sessions.consume_csrf(csrf, &binding).is_err() {
-                return login_response(
-                    state,
-                    StatusCode::OK,
-                    &redirect_to,
-                    Some("Invalid form submission"),
-                    &binding,
-                );
+                return login_error_redirect(state, &redirect_to, "expired");
             }
             let rate_check = {
                 let rate = state.inner.rate.clone();
@@ -385,13 +382,7 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
             };
             if rate_check.is_err() {
                 warn!(ip = %client.ip, "login locked out");
-                return login_response(
-                    state,
-                    StatusCode::OK,
-                    &redirect_to,
-                    Some("Too many attempts. Try again later."),
-                    &binding,
-                );
+                return login_error_redirect(state, &redirect_to, "locked");
             }
             if username.is_empty()
                 || password.is_empty()
@@ -405,13 +396,7 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
                     rate.record_failure(&ip, &user)
                 })
                 .await;
-                return login_response(
-                    state,
-                    StatusCode::OK,
-                    &redirect_to,
-                    Some("Enter a username and password."),
-                    &binding,
-                );
+                return login_error_redirect(state, &redirect_to, "required");
             }
             match state.inner.directory.authenticate(username, password).await {
                 Ok(user) => {
@@ -434,13 +419,7 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
                         Ok(grant) => grant,
                         Err(error) => {
                             warn!(error = %error, "could not issue a session");
-                            return login_response(
-                                state,
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                &redirect_to,
-                                Some("Authentication service is misconfigured."),
-                                &binding,
-                            );
+                            return login_error_redirect(state, &redirect_to, "misconfigured");
                         }
                     };
                     let cookie = state
@@ -465,33 +444,15 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
                         rate.record_failure(&ip, &user_owned)
                     })
                     .await;
-                    login_response(
-                        state,
-                        StatusCode::OK,
-                        &redirect_to,
-                        Some("Invalid username or password."),
-                        &binding,
-                    )
+                    login_error_redirect(state, &redirect_to, "invalid")
                 }
                 Err(DirectoryError::Unavailable(message)) => {
                     warn!(error = %message, "directory unavailable during login");
-                    login_response(
-                        state,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &redirect_to,
-                        Some("Authentication service is unavailable."),
-                        &binding,
-                    )
+                    login_error_redirect(state, &redirect_to, "unavailable")
                 }
                 Err(error) => {
                     warn!(error = %error, "directory configuration error");
-                    login_response(
-                        state,
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &redirect_to,
-                        Some("Authentication service is misconfigured."),
-                        &binding,
-                    )
+                    login_error_redirect(state, &redirect_to, "misconfigured")
                 }
             }
         }
@@ -622,7 +583,6 @@ fn default_login_render(context: &LoginRender<'_>) -> String {
 
 fn login_response(
     state: &AuthState,
-    status: StatusCode,
     redirect_to: &str,
     error: Option<&str>,
     binding: &str,
@@ -643,7 +603,7 @@ fn login_response(
     let csp = format!(
         "default-src 'self'; form-action 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'nonce-{nonce}'; img-src 'self' data:; font-src 'self' data:"
     );
-    let mut response = (status, Html(page)).into_response();
+    let mut response = (StatusCode::OK, Html(page)).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -652,6 +612,17 @@ fn login_response(
         HeaderValue::from_str(&csp).expect("ascii CSP"),
     );
     response
+}
+
+fn login_error_redirect(state: &AuthState, redirect_to: &str, code: &str) -> Response {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("error", code)
+        .append_pair("redirect", redirect_to)
+        .finish();
+    redirect(&format!(
+        "{}?{}",
+        state.inner.config.proxy.login_path, query
+    ))
 }
 
 fn login_redirect(state: &AuthState, path: &str, query: Option<&str>) -> Response {
@@ -709,6 +680,14 @@ fn wants_html(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+fn login_refresh_requested(query: Option<&str>) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    url::form_urlencoded::parse(query.as_bytes())
+        .any(|(key, value)| key == "csrf_refresh" && value == "1")
+}
+
 fn query_error(query: Option<&str>) -> Option<&'static str> {
     let query = query?;
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -717,6 +696,9 @@ fn query_error(query: Option<&str>) -> Option<&'static str> {
                 "invalid" => Some("Invalid username or password."),
                 "required" => Some("Username and password required."),
                 "locked" => Some("Too many failed attempts. Please try again later."),
+                "expired" => Some("Your sign-in page expired. Please try again."),
+                "unavailable" => Some("Authentication service is unavailable."),
+                "misconfigured" => Some("Authentication service is misconfigured."),
                 _ => None,
             };
         }
@@ -1103,9 +1085,25 @@ mod tests {
             query_error(Some("error=locked")),
             Some("Too many failed attempts. Please try again later.")
         );
+        assert_eq!(
+            query_error(Some("error=expired")),
+            Some("Your sign-in page expired. Please try again.")
+        );
+        assert_eq!(
+            query_error(Some("error=unavailable")),
+            Some("Authentication service is unavailable.")
+        );
+        assert_eq!(
+            query_error(Some("error=misconfigured")),
+            Some("Authentication service is misconfigured.")
+        );
         assert_eq!(query_error(Some("error=unknown")), None);
         assert_eq!(query_error(Some("other=1")), None);
         assert_eq!(query_error(None), None);
+        assert!(!login_refresh_requested(None));
+        assert!(!login_refresh_requested(Some("error=invalid")));
+        assert!(!login_refresh_requested(Some("csrf_refresh=0")));
+        assert!(login_refresh_requested(Some("csrf_refresh=1")));
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub use config::{
 pub use directory::{
     AuthenticatedUser, Directory, DirectoryError, LdapDirectory, StaticDirectory, escape_filter,
 };
-pub use login::{escape, login_page, safe_redirect};
+pub use login::{escape, login_page, login_script, safe_redirect};
 #[cfg(feature = "axum")]
 pub use middleware::{AuthMethod, AuthState, AuthUser, LoginRender, LoginRenderer, middleware};
 pub use session::{
