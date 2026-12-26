@@ -1,5 +1,66 @@
 //! Login page rendering and redirect safety.
 
+const LOGIN_SCRIPT: &str = r#"<script nonce="__NONCE__">
+(function () {
+  const loginForm = document.getElementById('login-form');
+  const btn = document.getElementById('submit-btn');
+  const label = btn && btn.querySelector('.submit-label');
+  if (!loginForm || !btn || !label) return;
+  const csrfRefreshTimeoutMs = 5000;
+  let loginSubmitting = false;
+
+  async function refreshCsrfToken() {
+    const controller = new AbortController();
+    const deadline = setTimeout(function () {
+      controller.abort();
+    }, csrfRefreshTimeoutMs);
+    try {
+      const response = await fetch(loginForm.action, {
+        credentials: 'same-origin',
+        headers: { Accept: 'text/html' },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (!response.ok) return;
+      // Parse only the token input to avoid CSP reports from a full-page parse.
+      const field = (await response.text()).match(
+        /<input\b[^>]*\bname=["']csrf_token["'][^>]*>/i
+      );
+      const current = loginForm.querySelector('input[name="csrf_token"]');
+      if (!field || !current) return;
+      const template = document.createElement('template');
+      template.innerHTML = field[0];
+      const fresh = template.content.querySelector('input[name="csrf_token"]');
+      if (fresh && fresh.value) current.value = fresh.value;
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
+  loginForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (loginSubmitting) return;
+    label.textContent = 'Signing in…';
+    btn.disabled = true;
+    loginForm.setAttribute('aria-busy', 'true');
+    btn.classList.add('loading');
+    loginSubmitting = true;
+    const submitForm = function () {
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          HTMLFormElement.prototype.submit.call(loginForm);
+        });
+      });
+    };
+    refreshCsrfToken().then(submitForm, submitForm);
+  });
+})();
+</script>"#;
+
+pub fn login_script(nonce: &str) -> String {
+    LOGIN_SCRIPT.replace("__NONCE__", &escape(nonce))
+}
+
 pub fn login_page(
     app_name: &str,
     action: &str,
@@ -11,6 +72,7 @@ pub fn login_page(
     let error = error
         .map(|message| format!(r#"<p class="error" role="alert">{}</p>"#, escape(message)))
         .unwrap_or_default();
+    let script = login_script(nonce);
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -29,6 +91,7 @@ label{{display:block;margin:12px 0 6px;color:#aab4c5;font-size:12px}}
 input{{width:100%;height:38px;padding:0 10px;border:1px solid #33415a;border-radius:6px;background:#080d16;color:#f4f6fa}}
 button{{width:100%;height:38px;margin-top:18px;border:1px solid #5b4bc4;border-radius:6px;background:#6d56e8;color:#fff;font-weight:600;cursor:pointer}}
 button:hover{{background:#7c65f2}}
+button:disabled{{opacity:.7;cursor:wait}}
 .error{{margin:0 0 12px;padding:8px 10px;border:1px solid #743943;border-radius:6px;background:#29171d;color:#ffc1c7;font-size:12px}}
 </style>
 </head>
@@ -37,16 +100,17 @@ button:hover{{background:#7c65f2}}
 <h1>{app}</h1>
 <p class="lead">Sign in with your directory account.</p>
 {error}
-<form method="post" action="{action}">
+<form method="post" action="{action}" id="login-form">
 <input type="hidden" name="csrf_token" value="{csrf}"/>
 <input type="hidden" name="redirect" value="{redirect}"/>
 <label for="username">Username</label>
 <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus required/>
 <label for="password">Password</label>
 <input id="password" name="password" type="password" autocomplete="current-password" required/>
-<button type="submit">Sign in</button>
+<button type="submit" id="submit-btn"><span class="submit-label">Sign in</span></button>
 </form>
 </main>
+{script}
 </body>
 </html>"#,
         app = escape(app_name),
@@ -55,6 +119,7 @@ button:hover{{background:#7c65f2}}
         redirect = escape(redirect),
         error = error,
         nonce = escape(nonce),
+        script = script,
     )
 }
 
@@ -138,5 +203,22 @@ mod tests {
         assert!(page.contains(r#"<style nonce="nonce">"#));
         assert!(page.contains(r#"name="csrf_token""#));
         assert!(!page.contains("<bad>"));
+    }
+
+    #[test]
+    fn login_page_embeds_the_shared_submit_script() {
+        let page = login_page("App", "/_auth/login", "csrf", "/", None, "nonce");
+        assert!(page.contains(r#"<script nonce="nonce">"#));
+        assert!(page.contains("const csrfRefreshTimeoutMs = 5000;"));
+        assert!(page.contains("refreshCsrfToken()"));
+        assert!(page.contains("event.preventDefault();"));
+        assert!(!page.contains("history.replaceState"));
+    }
+
+    #[test]
+    fn login_script_escapes_the_nonce() {
+        let script = login_script("\"<");
+        assert!(script.contains(r#"nonce="&quot;&lt;""#));
+        assert!(!script.contains("\"<"));
     }
 }
