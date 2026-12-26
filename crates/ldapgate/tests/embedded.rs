@@ -200,6 +200,27 @@ async fn login(app: &Router, username: &str, password: &str) -> http::Response<B
         .unwrap()
 }
 
+async fn follow_login_error(app: &Router, response: http::Response<Body>) -> (String, String) {
+    let (status, headers, _) = read_response(response).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers
+        .get(header::LOCATION)
+        .expect("login redirect location")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let response = app
+        .clone()
+        .oneshot(with_peer(
+            request("GET", &location).body(Body::empty()).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let (page_status, _, html) = read_response(response).await;
+    assert_eq!(page_status, StatusCode::OK);
+    (location, html)
+}
+
 #[tokio::test]
 async fn browser_login_cookie_headers_and_logout() {
     let app = app("").await;
@@ -374,14 +395,14 @@ async fn login_failures_lock_out_the_ip_and_user() {
     let app = app("rate_limit_max_failures: 3\n  rate_limit_window_seconds: 60\n  rate_limit_lockout_seconds: 60").await;
     for _ in 0..3 {
         let response = login(&app, "alice", "wrong").await;
-        let (status, _, html) = read_response(response).await;
-        assert_eq!(status, StatusCode::OK);
+        let (location, html) = follow_login_error(&app, response).await;
+        assert!(location.contains("error=invalid"));
         assert!(html.contains("Invalid username or password"));
     }
     let response = login(&app, "alice", "secret").await;
-    let (status, _, html) = read_response(response).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("Too many attempts"));
+    let (location, html) = follow_login_error(&app, response).await;
+    assert!(location.contains("error=locked"));
+    assert!(html.contains("Too many failed attempts"));
 }
 
 #[tokio::test]
@@ -406,8 +427,8 @@ async fn csrf_origin_and_logout_method_are_enforced() {
         .oneshot(form_request("/_auth/login", form))
         .await
         .unwrap();
-    let (status, _, html) = read_response(response).await;
-    assert_eq!(status, StatusCode::OK);
+    let (location, html) = follow_login_error(&app, response).await;
+    assert!(location.contains("error=expired"));
     assert!(html.contains("Your sign-in page expired. Please try again."));
     assert!(!html.contains("Invalid form submission"));
 
@@ -428,8 +449,8 @@ async fn csrf_origin_and_logout_method_are_enforced() {
         .oneshot(form_request("/_auth/login", &form))
         .await
         .unwrap();
-    let (status, _, html) = read_response(response).await;
-    assert_eq!(status, StatusCode::OK);
+    let (location, html) = follow_login_error(&app, response).await;
+    assert!(location.contains("error=expired"));
     assert!(html.contains("Your sign-in page expired. Please try again."));
     assert!(!html.contains("Invalid form submission"));
 
@@ -577,12 +598,12 @@ async fn shared_rate_limit_crosses_app_instances() {
     let second = app(&extra).await;
     for _ in 0..2 {
         let response = login(&first, "alice", "wrong").await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
     }
     let response = login(&second, "alice", "secret").await;
-    let (status, _, html) = read_response(response).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("Too many attempts"));
+    let (location, html) = follow_login_error(&second, response).await;
+    assert!(location.contains("error=locked"));
+    assert!(html.contains("Too many failed attempts"));
 }
 
 #[tokio::test]
@@ -615,12 +636,13 @@ async fn login_rejects_bad_content_length_media_type_and_empty_fields() {
         .append_pair("csrf_token", &csrf)
         .finish();
     let response = app
+        .clone()
         .oneshot(form_request("/_auth/login", &form))
         .await
         .unwrap();
-    let (status, _, html) = read_response(response).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("Enter a username and password"));
+    let (location, html) = follow_login_error(&app, response).await;
+    assert!(location.contains("error=required"));
+    assert!(html.contains("Username and password required"));
 }
 
 trait Tap: Sized {
@@ -652,8 +674,8 @@ async fn unavailable_directories_return_service_errors() {
     let directory = Arc::new(StaticDirectory::new().unavailable());
     let app = app_with_directory("", directory).await;
     let response = login(&app, "alice", "secret").await;
-    let (status, _, html) = read_response(response).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (location, html) = follow_login_error(&app, response).await;
+    assert!(location.contains("error=unavailable"));
     assert!(html.contains("Authentication service is unavailable"));
 
     let credentials = STANDARD.encode("alice:secret");
@@ -700,11 +722,11 @@ async fn non_ascii_redirect_query_does_not_panic() {
 }
 
 #[tokio::test]
-async fn configuration_errors_return_a_server_error() {
+async fn configuration_errors_redirect_to_the_login_page_with_an_error() {
     let app = app_with_directory("", Arc::new(BrokenDirectory)).await;
     let response = login(&app, "alice", "secret").await;
-    let (status, _, html) = read_response(response).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (location, html) = follow_login_error(&app, response).await;
+    assert!(location.contains("error=misconfigured"));
     assert!(html.contains("misconfigured"));
 }
 
@@ -809,8 +831,8 @@ async fn a_session_that_cannot_be_issued_returns_a_server_error() {
     let directory = Arc::new(StaticDirectory::new().with_user(&username, "secret"));
     let app = app_with_directory("", directory).await;
     let response = login(&app, &username, "secret").await;
-    let (status, _, html) = read_response(response).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (location, html) = follow_login_error(&app, response).await;
+    assert!(location.contains("error=misconfigured"));
     assert!(html.contains("misconfigured"));
 }
 
@@ -1072,7 +1094,8 @@ async fn login_rejects_oversized_credentials() {
             .oneshot(form_request("/_auth/login", &form))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let (location, _) = follow_login_error(&app, response).await;
+        assert!(location.contains("error=required"));
     }
 }
 
@@ -1179,12 +1202,13 @@ async fn login_rejects_an_empty_password_for_a_present_username() {
         .append_pair("csrf_token", &csrf)
         .finish();
     let response = app
+        .clone()
         .oneshot(form_request("/_auth/login", &form))
         .await
         .unwrap();
-    let (status, _, html) = read_response(response).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(html.contains("Enter a username and password"));
+    let (location, html) = follow_login_error(&app, response).await;
+    assert!(location.contains("error=required"));
+    assert!(html.contains("Username and password required"));
 }
 
 #[tokio::test]

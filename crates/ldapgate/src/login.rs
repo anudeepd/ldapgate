@@ -1,85 +1,64 @@
 //! Login page rendering and redirect safety.
 
 const LOGIN_SCRIPT: &str = r#"<script nonce="__NONCE__">
-const loginForm = document.getElementById('login-form');
-const csrfRefreshTimeoutMs = 5000;
-const hasError = __HAS_ERROR__;
-const errorCode = '__ERROR_CODE__';
-let loginSubmitting = false;
-
-if (hasError) {
-  const params = new URLSearchParams();
-  const redirectInput = loginForm.querySelector('input[name="redirect"]');
-  if (redirectInput && redirectInput.value) params.set('redirect', redirectInput.value);
-  if (errorCode) params.set('error', errorCode);
-  const query = params.toString();
-  history.replaceState(null, '', location.pathname + (query ? `?${query}` : ''));
-}
-
-async function refreshCsrfToken() {
-  const controller = new AbortController();
-  const deadline = setTimeout(function () {
-    controller.abort();
-  }, csrfRefreshTimeoutMs);
-  try {
-    const response = await fetch(loginForm.action, {
-      credentials: 'same-origin',
-      headers: { Accept: 'text/html' },
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    if (!response.ok) return;
-    // Parse only the token input to avoid CSP reports from a full-page parse.
-    const field = (await response.text()).match(
-      /<input\b[^>]*\bname=["']csrf_token["'][^>]*>/i
-    );
-    const current = loginForm.querySelector('input[name="csrf_token"]');
-    if (!field || !current) return;
-    const template = document.createElement('template');
-    template.innerHTML = field[0];
-    const fresh = template.content.querySelector('input[name="csrf_token"]');
-    if (fresh && fresh.value) current.value = fresh.value;
-  } finally {
-    clearTimeout(deadline);
-  }
-}
-
-loginForm.addEventListener('submit', function (event) {
-  event.preventDefault();
-  if (loginSubmitting) return;
+(function () {
+  const loginForm = document.getElementById('login-form');
   const btn = document.getElementById('submit-btn');
-  const label = btn.querySelector('.submit-label');
-  label.textContent = 'Signing in…';
-  btn.disabled = true;
-  loginForm.setAttribute('aria-busy', 'true');
-  loginSubmitting = true;
-  const submitForm = function () {
-    requestAnimationFrame(function () {
-      requestAnimationFrame(function () {
-        HTMLFormElement.prototype.submit.call(loginForm);
+  const label = btn && btn.querySelector('.submit-label');
+  if (!loginForm || !btn || !label) return;
+  const csrfRefreshTimeoutMs = 5000;
+  let loginSubmitting = false;
+
+  async function refreshCsrfToken() {
+    const controller = new AbortController();
+    const deadline = setTimeout(function () {
+      controller.abort();
+    }, csrfRefreshTimeoutMs);
+    try {
+      const response = await fetch(loginForm.action, {
+        credentials: 'same-origin',
+        headers: { Accept: 'text/html' },
+        cache: 'no-store',
+        signal: controller.signal,
       });
-    });
-  };
-  refreshCsrfToken().then(submitForm, submitForm);
-});
+      if (!response.ok) return;
+      // Parse only the token input to avoid CSP reports from a full-page parse.
+      const field = (await response.text()).match(
+        /<input\b[^>]*\bname=["']csrf_token["'][^>]*>/i
+      );
+      const current = loginForm.querySelector('input[name="csrf_token"]');
+      if (!field || !current) return;
+      const template = document.createElement('template');
+      template.innerHTML = field[0];
+      const fresh = template.content.querySelector('input[name="csrf_token"]');
+      if (fresh && fresh.value) current.value = fresh.value;
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
+  loginForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (loginSubmitting) return;
+    label.textContent = 'Signing in…';
+    btn.disabled = true;
+    loginForm.setAttribute('aria-busy', 'true');
+    btn.classList.add('loading');
+    loginSubmitting = true;
+    const submitForm = function () {
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          HTMLFormElement.prototype.submit.call(loginForm);
+        });
+      });
+    };
+    refreshCsrfToken().then(submitForm, submitForm);
+  });
+})();
 </script>"#;
 
-fn login_error_code(message: &str) -> &'static str {
-    match message {
-        "Invalid username or password." | "Invalid username or password" => "invalid",
-        "Enter a username and password." | "Username and password required." => "required",
-        "Too many attempts. Try again later."
-        | "Too many failed attempts. Please try again later." => "locked",
-        "Invalid form submission" | "Your sign-in page expired. Please try again." => "expired",
-        _ => "",
-    }
-}
-
-fn login_error_display(message: &str) -> &str {
-    match message {
-        "Invalid form submission" => "Your sign-in page expired. Please try again.",
-        other => other,
-    }
+pub fn login_script(nonce: &str) -> String {
+    LOGIN_SCRIPT.replace("__NONCE__", &escape(nonce))
 }
 
 pub fn login_page(
@@ -90,20 +69,10 @@ pub fn login_page(
     error: Option<&str>,
     nonce: &str,
 ) -> String {
-    let error_display = error.map(login_error_display);
-    let has_error = if error_display.is_some() {
-        "true"
-    } else {
-        "false"
-    };
-    let error_code = error.map(login_error_code).unwrap_or("");
-    let error = error_display
+    let error = error
         .map(|message| format!(r#"<p class="error" role="alert">{}</p>"#, escape(message)))
         .unwrap_or_default();
-    let script = LOGIN_SCRIPT
-        .replace("__NONCE__", &escape(nonce))
-        .replace("__HAS_ERROR__", has_error)
-        .replace("__ERROR_CODE__", error_code);
+    let script = login_script(nonce);
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -237,49 +206,19 @@ mod tests {
     }
 
     #[test]
-    fn login_page_maps_errors_to_reloadable_query_codes() {
-        for (message, code) in [
-            ("Invalid username or password.", "invalid"),
-            ("Invalid username or password", "invalid"),
-            ("Enter a username and password.", "required"),
-            ("Username and password required.", "required"),
-            ("Too many attempts. Try again later.", "locked"),
-            (
-                "Too many failed attempts. Please try again later.",
-                "locked",
-            ),
-            ("Invalid form submission", "expired"),
-            ("Your sign-in page expired. Please try again.", "expired"),
-            ("Something else", ""),
-        ] {
-            let page = login_page("App", "/_auth/login", "csrf", "/", Some(message), "nonce");
-            assert!(
-                page.contains(&format!("const errorCode = '{code}';")),
-                "{message}"
-            );
-        }
+    fn login_page_embeds_the_shared_submit_script() {
         let page = login_page("App", "/_auth/login", "csrf", "/", None, "nonce");
-        assert!(page.contains("const errorCode = '';"));
-        assert!(page.contains("const hasError = false;"));
+        assert!(page.contains(r#"<script nonce="nonce">"#));
+        assert!(page.contains("const csrfRefreshTimeoutMs = 5000;"));
+        assert!(page.contains("refreshCsrfToken()"));
+        assert!(page.contains("event.preventDefault();"));
+        assert!(!page.contains("history.replaceState"));
     }
 
     #[test]
-    fn login_page_renders_refresh_script_and_retry_message() {
-        let page = login_page(
-            "App",
-            "/_auth/login",
-            "csrf",
-            "/",
-            Some("Invalid form submission"),
-            "nonce",
-        );
-        assert!(page.contains("Your sign-in page expired. Please try again."));
-        assert!(!page.contains("Invalid form submission"));
-        assert!(page.contains("const hasError = true;"));
-        assert!(page.contains("const errorCode = 'expired';"));
-        assert!(page.contains(r#"<script nonce="nonce">"#));
-        assert!(page.contains("const csrfRefreshTimeoutMs = 5000;"));
-        assert!(page.contains("history.replaceState"));
-        assert!(page.contains("event.preventDefault();"));
+    fn login_script_escapes_the_nonce() {
+        let script = login_script("\"<");
+        assert!(script.contains(r#"nonce="&quot;&lt;""#));
+        assert!(!script.contains("\"<"));
     }
 }
