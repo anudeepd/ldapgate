@@ -1062,6 +1062,26 @@ async fn a_control_character_username_does_not_inject_a_header() {
 }
 
 #[tokio::test]
+async fn login_refresh_marker_renders_a_fresh_token_with_a_valid_session_cookie() {
+    let app = app("").await;
+    let response = login(&app, "alice", "secret").await;
+    let cookie = cookie_from(response.headers());
+    let response = app
+        .oneshot(with_peer(
+            request("GET", "/_auth/login?csrf_refresh=1")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let (status, headers, html) = read_response(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::LOCATION).is_none());
+    assert!(!csrf_from(&html).is_empty());
+}
+
+#[tokio::test]
 async fn login_error_query_stays_visible_with_a_valid_session_cookie() {
     let app = app("").await;
     let response = login(&app, "alice", "secret").await;

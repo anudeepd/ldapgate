@@ -15,7 +15,9 @@ const LOGIN_SCRIPT: &str = r#"<script nonce="__NONCE__">
       controller.abort();
     }, csrfRefreshTimeoutMs);
     try {
-      const response = await fetch(loginForm.action, {
+      const refreshUrl = new URL(loginForm.action, window.location.href);
+      refreshUrl.searchParams.set('csrf_refresh', '1');
+      const response = await fetch(refreshUrl, {
         credentials: 'same-origin',
         headers: { Accept: 'text/html' },
         cache: 'no-store',
@@ -25,7 +27,7 @@ const LOGIN_SCRIPT: &str = r#"<script nonce="__NONCE__">
       if (!response.ok) return;
       // Parse only the token input to avoid CSP reports from a full-page parse.
       const field = (await response.text()).match(
-        /<input\b[^>]*\bname=["']csrf_token["'][^>]*>/i
+        /<input\b[^>]*\bname\s*=\s*(?:["']csrf_token["']|csrf_token(?=[\s/>]))[^>]*>/i
       );
       const current = loginForm.querySelector('input[name="csrf_token"]');
       if (!field || !current) return;
@@ -219,6 +221,8 @@ mod tests {
         assert!(page.contains("refreshCsrfToken()"));
         assert!(page.contains("event.preventDefault();"));
         assert!(page.contains("redirect: 'error'"));
+        assert!(page.contains("csrf_refresh"));
+        assert!(page.contains("csrf_token(?="));
         assert!(page.contains("pageshow"));
         assert!(!page.contains("requestAnimationFrame"));
         assert!(!page.contains("history.replaceState"));

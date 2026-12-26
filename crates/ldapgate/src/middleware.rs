@@ -308,8 +308,10 @@ async fn login_route(state: &AuthState, request: Request, client: &ClientInfo) -
     match *request.method() {
         Method::GET | Method::HEAD => {
             let target = redirect_target(request.uri().query(), "/");
+            let refresh = login_refresh_requested(request.uri().query());
             let error = query_error(request.uri().query());
-            if error.is_none()
+            if !refresh
+                && error.is_none()
                 && let Some(token) =
                     parse_cookie(request.headers(), state.inner.sessions.cookie_name())
             {
@@ -676,6 +678,14 @@ fn wants_html(headers: &HeaderMap) -> bool {
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_ascii_lowercase().contains("text/html"))
         .unwrap_or(false)
+}
+
+fn login_refresh_requested(query: Option<&str>) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    url::form_urlencoded::parse(query.as_bytes())
+        .any(|(key, value)| key == "csrf_refresh" && value == "1")
 }
 
 fn query_error(query: Option<&str>) -> Option<&'static str> {
@@ -1090,6 +1100,10 @@ mod tests {
         assert_eq!(query_error(Some("error=unknown")), None);
         assert_eq!(query_error(Some("other=1")), None);
         assert_eq!(query_error(None), None);
+        assert!(!login_refresh_requested(None));
+        assert!(!login_refresh_requested(Some("error=invalid")));
+        assert!(!login_refresh_requested(Some("csrf_refresh=0")));
+        assert!(login_refresh_requested(Some("csrf_refresh=1")));
     }
 
     #[test]
